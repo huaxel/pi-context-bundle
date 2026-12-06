@@ -8,8 +8,10 @@ import { fileURLToPath } from "node:url";
 const pkg = fileURLToPath(new URL("../", import.meta.url));
 const host = import.meta.resolve("@earendil-works/pi-coding-agent");
 const { loadExtensions } = await import(new URL("./core/extensions/loader.js", host));
+const npmEntry = process.env.npm_execpath;
+assert.ok(npmEntry, "run this check with npm run verify:pack");
 const scratch = mkdtempSync(join(tmpdir(), "pi-context-pack-"));
-const npm = (args, cwd) => execFileSync("npm", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+const npm = (args, cwd) => execFileSync(process.execPath, [npmEntry, ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
 try {
   const [artifact] = JSON.parse(npm(["pack", "--json", "--ignore-scripts", "--pack-destination", scratch], pkg));
   const files = artifact.files.map(({ path }) => path);

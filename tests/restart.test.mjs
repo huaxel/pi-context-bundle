@@ -1,0 +1,343 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const host = import.meta.resolve("@earendil-works/pi-coding-agent");
+const { SessionManager } = await import(host);
+const { loadExtensions } = await import(new URL("./core/extensions/loader.js", host));
+const { initTheme, theme } = await import(new URL("./modes/interactive/theme/theme.js", host));
+initTheme();
+const path = fileURLToPath(new URL("../restart.ts", import.meta.url));
+const reply = (stopReason = "stop") => ({ stopReason, content: [{ type: "text", text: "Generated draft" }] });
+
+async function fixture() {
+  const { extensions: [extension], errors } = await loadExtensions([path], process.cwd());
+  assert.deepEqual(errors, []);
+  const confirmations = [], notifications = [], requests = [], sent = [], reviews = [];
+  const status = new Map();
+  let editorText = "";
+  const ctx = {
+    mode: "tui",
+    model: { provider: "fixture", contextWindow: 4096, maxTokens: 512 },
+    sessionManager: SessionManager.inMemory(),
+    modelRegistry: { async complete(...args) { requests.push(args); return reply(); } },
+    isIdle: () => true,
+    async newSession({ parentSession, withSession }) {
+      assert.equal(parentSession, "/fixture/parent.jsonl");
+      await withSession({ async sendUserMessage(text, options) { sent.push({ text, options }); } });
+      return { cancelled: false };
+    },
+    ui: {
+      notify: (...args) => notifications.push(args),
+      async confirm(...args) { confirmations.push(args); return true; },
+      async editor(_title, draft) { reviews.push(draft); return `${draft} reviewed`; },
+      async custom(factory) {
+        let loader;
+        try {
+          return await new Promise((resolve) => {
+            loader = factory({ requestRender() {} }, theme, undefined, resolve);
+          });
+        } finally {
+          loader?.dispose();
+        }
+      },
+      setStatus: (key, value) => status.set(key, value),
+      getEditorText: () => editorText,
+      setEditorText: (text) => { editorText = text; },
+    },
+  };
+  ctx.sessionManager.getSessionFile = () => "/fixture/parent.jsonl";
+  return {
+    ctx, confirmations, notifications, requests, sent, reviews, status,
+    user: (content = "Previous request") => ctx.sessionManager.appendMessage({ role: "user", content, timestamp: Date.now() }),
+    restart: (args = "") => extension.commands.get("restart").handler(args, ctx),
+    inspect: (args = "") => extension.commands.get("context").handler(args, ctx),
+    stage: () => extension.tools.get("propose_restart").definition.execute("stage", { handoff: "Staged draft" }, undefined, undefined, ctx),
+    emit: async (type, data) => {
+      for (const handler of extension.handlers.get(type)) await handler({ type, ...data }, ctx);
+    },
+    shortcut: () => extension.shortcuts.get("ctrl+shift+r").handler(ctx),
+  };
+}
+
+test("empty conversations and invalid staged arguments never ask for consent", async () => {
+  const f = await fixture();
+  await f.restart();
+  assert.match(f.notifications.at(-1)[0], /No conversation/);
+  f.user();
+  await f.restart(" --staged\tunexpected ");
+  assert.match(f.notifications.at(-1)[0], /Usage/);
+  assert.deepEqual(f.confirmations, []);
+  assert.deepEqual(f.requests, []);
+});
+
+test("generated handoff budgets history, omits reasoning, and sends only the reviewed draft", async () => {
+  const f = await fixture();
+  f.user("old marker " + "🦋".repeat(5000));
+  f.user("retained signal");
+  f.ctx.sessionManager.appendMessage({ role: "assistant", timestamp: Date.now(), content: [
+    { type: "thinking", thinking: "private marker" }, { type: "text", text: "visible decision" },
+  ] });
+  await f.restart("Next phase");
+  assert.match(f.confirmations[0][1], /Only the most recent text/);
+  assert.equal(f.requests.length, 1);
+  const [, request, options] = f.requests[0];
+  const text = request.messages[0].content[0].text;
+  assert.match(text, /Earlier retained history omitted/);
+  assert.match(text, /retained signal[\s\S]*visible decision[\s\S]*Next phase/);
+  assert.doesNotMatch(text, /old marker|private marker/);
+  assert.equal(options.cacheRetention, "none");
+  assert.equal(options.maxTokens, 512);
+  assert.ok(Buffer.byteLength(text) + Buffer.byteLength(request.systemPrompt) + options.maxTokens <= 4096 - 256);
+  assert.deepEqual(f.reviews, ["Generated draft"]);
+  assert.deepEqual(f.sent, [{ text: "Generated draft reviewed", options: { expandPromptTemplates: false } }]);
+});
+
+test("handoff presets guide only generation and fit within the request budget", async () => {
+  const f = await fixture();
+  f.user("A".repeat(8000));
+  f.user("Recent evidence");
+  for (const [mode, emphasis] of [["debug", /smallest known reproduction/], ["review", /checks actually run/], ["plan", /next milestone/]]) {
+    await f.restart(`--${mode} Finish the next phase`);
+    const [, request, options] = f.requests.at(-1);
+    const text = request.messages[0].content[0].text;
+    assert.match(request.systemPrompt, emphasis);
+    assert.match(text, /Recent evidence[\s\S]*<goal>\nFinish the next phase\n<\/goal>/);
+    assert.ok(Buffer.byteLength(text) + Buffer.byteLength(request.systemPrompt) + options.maxTokens <= 4096 - 256);
+  }
+  assert.equal(f.confirmations.length, 3);
+  assert.deepEqual(f.reviews, ["Generated draft", "Generated draft", "Generated draft"]);
+});
+
+test("conflicting leading flags fail before consent and -- escapes literal goals", async () => {
+  const f = await fixture();
+  f.user();
+  for (const args of ["--debug --plan", "--workspace --workspace", "--review --staged"]) {
+    await f.restart(args);
+    assert.equal(f.notifications.at(-1)[1], "error");
+  }
+  assert.deepEqual(f.confirmations, []);
+  assert.deepEqual(f.requests, []);
+  await f.restart("-- --debug is a literal goal");
+  const [, request] = f.requests.at(-1);
+  assert.match(request.messages[0].content[0].text, /<goal>\n--debug is a literal goal\n<\/goal>/);
+  assert.doesNotMatch(request.systemPrompt, /Handoff emphasis/);
+});
+
+test("Git snapshot is bounded, reviewable, and absent from the draft request", async (t) => {
+  const f = await fixture();
+  const cwd = await mkdtemp(join(tmpdir(), "pi-restart-workspace-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  execFileSync("git", ["init", "--quiet", "-b", "workspace-branch"], { cwd });
+  for (let i = 0; i < 15; i++) {
+    await writeFile(join(cwd, `workspace-only-${String(i).padStart(2, "0")}.txt`), "file content not for handoff");
+  }
+  f.ctx.cwd = cwd;
+  f.ctx.isProjectTrusted = () => true;
+  f.ctx.ui.editor = async (_title, draft) => { f.reviews.push(draft); return "Approved without snapshot"; };
+  f.user();
+  await f.restart("--workspace --debug Next phase");
+  assert.match(f.requests[0][1].systemPrompt, /smallest known reproduction/);
+  const request = f.requests[0][1].messages[0].content[0].text;
+  assert.match(request, /<goal>\nNext phase\n<\/goal>/);
+  assert.doesNotMatch(request, /workspace-branch|workspace-only|--workspace/);
+  assert.match(f.reviews[0], /## Workspace snapshot/);
+  assert.match(f.reviews[0], /workspace-branch/);
+  assert.match(f.reviews[0], /\?\? workspace-only-00\.txt/);
+  assert.match(f.reviews[0], /3 more status lines/);
+  assert.doesNotMatch(f.reviews[0], /workspace-only-12|file content not for handoff/);
+  assert.equal(f.sent[0].text, "Approved without snapshot");
+});
+
+test("workspace mode gracefully falls back without project trust or Git status", async () => {
+  const f = await fixture();
+  f.user();
+  f.ctx.isProjectTrusted = () => false;
+  await f.restart("--workspace --staged");
+  assert.match(f.notifications.at(-1)[0], /cannot be combined/);
+  assert.deepEqual(f.requests, []);
+  await f.restart("--workspace");
+  assert.match(f.notifications.at(-1)[0], /project is not trusted/);
+  assert.deepEqual(f.reviews, ["Generated draft"]);
+  f.ctx.isProjectTrusted = () => true;
+  f.ctx.cwd = join(tmpdir(), `pi-no-checkout-${process.pid}`, "missing");
+  await f.restart("--workspace");
+  assert.match(f.notifications.at(-1)[0], /Git status unavailable/);
+  assert.deepEqual(f.reviews, ["Generated draft", "Generated draft"]);
+});
+
+test("a single oversized message is clipped on a UTF-8 boundary", async () => {
+  const f = await fixture();
+  f.user("old marker " + "🦋".repeat(5000) + " newest marker");
+  await f.restart();
+  const text = f.requests[0][1].messages[0].content[0].text;
+  assert.match(text, /omitted[\s\S]*🦋 newest marker/);
+  assert.doesNotMatch(text, /old marker|\uFFFD/);
+});
+
+test("declining either consent prompt prevents generation", async () => {
+  const f = await fixture();
+  const id = f.user();
+  f.ctx.sessionManager.appendCompaction("Native checkpoint", id, 100, { kind: "openai-codex-native-compaction" });
+  for (const accepted of [0, 1]) {
+    const titles = [];
+    f.ctx.ui.confirm = async (title) => (titles.push(title), titles.length <= accepted);
+    await f.restart();
+    assert.equal(titles.length, accepted + 1);
+    if (accepted) assert.match(titles[1], /Native Codex/);
+  }
+  assert.deepEqual(f.requests, []);
+});
+
+test("session changes at either consent prompt or after generation cannot replace the session", async () => {
+  for (const at of [1, 2, 3]) {
+    const f = await fixture();
+    const id = f.user();
+    f.ctx.sessionManager.appendCompaction("Native checkpoint", id, 100, { kind: "openai-codex-native-compaction" });
+    const switchSession = () => { f.ctx.sessionManager.newSession(); };
+    let confirmations = 0;
+    f.ctx.ui.confirm = async () => {
+      if (++confirmations === at) switchSession();
+      return true;
+    };
+    const complete = f.ctx.modelRegistry.complete;
+    f.ctx.modelRegistry.complete = async (...args) => {
+      const result = await complete(...args);
+      switchSession();
+      return result;
+    };
+    await f.restart();
+    assert.equal(f.requests.length, at === 3 ? 1 : 0);
+    assert.deepEqual(f.reviews, []);
+    assert.deepEqual(f.sent, []);
+  }
+});
+
+test("shutdown while waiting for idle prevents access to invalidated Pi context", async () => {
+  const f = await fixture();
+  const sessionManager = f.ctx.sessionManager;
+  let invalidated = false;
+  Object.defineProperty(f.ctx, "sessionManager", { get() {
+    if (invalidated) throw new Error("This extension ctx is stale");
+    return sessionManager;
+  } });
+  f.user();
+  f.ctx.isIdle = () => false;
+  f.ctx.waitForIdle = async () => {
+    await f.emit("session_shutdown");
+    invalidated = true;
+  };
+  await f.restart();
+  assert.deepEqual(f.confirmations, []);
+  assert.deepEqual(f.sent, []);
+});
+
+test("provider errors, aborts, and review cancellation cannot submit a handoff", async () => {
+  const f = await fixture();
+  f.user();
+  for (const stopReason of ["error", "aborted"]) {
+    f.ctx.modelRegistry.complete = async () => ({ ...reply(stopReason), errorMessage: "Provider failed" });
+    await f.restart();
+    assert.match(f.notifications.at(-1)[0], stopReason === "error" ? /Provider failed/ : /cancelled/);
+  }
+  assert.deepEqual(f.reviews, []);
+  f.ctx.modelRegistry.complete = async () => reply("length");
+  f.ctx.ui.editor = async () => undefined;
+  await f.restart();
+  assert.match(f.notifications.at(-1)[0], /output limit/);
+  f.ctx.ui.editor = async () => "  ";
+  await f.restart();
+  assert.match(f.notifications.at(-1)[0], /Handoff is empty/);
+  assert.deepEqual(f.sent, []);
+});
+
+test("branch movement during generated review prevents submission", async () => {
+  const f = await fixture();
+  const oldLeaf = f.user();
+  f.user("newer request");
+  f.ctx.ui.editor = async () => {
+    f.ctx.sessionManager.branch(oldLeaf);
+    return "Approved for the previous branch";
+  };
+  await f.restart();
+  assert.equal(f.requests.length, 1);
+  assert.match(f.notifications.at(-1)[0], /Conversation changed/);
+  assert.deepEqual(f.sent, []);
+});
+
+test("context inspector counts projected messages and keeps the preview local", async () => {
+  const f = await fixture();
+  const sm = f.ctx.sessionManager;
+  f.user("A".repeat(8_000));
+  const kept = f.user("keep");
+  const edited = f.user("B".repeat(8_000));
+  sm.appendCompaction("summary!", kept, 4000, { kind: "mech-compact" });
+  sm.appendContextEdit(edited, null);
+  for (const toolName of ["read", "bash"]) {
+    sm.appendMessage({ role: "toolResult", toolName, content: [{ type: "text", text: "private!" }], timestamp: Date.now() });
+  }
+  f.ctx.getContextUsage = () => ({ tokens: 1024, contextWindow: 4096, percent: 25 });
+  await f.stage();
+  await f.inspect();
+  const preview = f.reviews.at(-1);
+  assert.match(preview, /1,024 \/ 4,096 tokens \(25\.0%\)/);
+  assert.match(preview, /User messages: ~1 tokens/);
+  assert.match(preview, /Read results: ~2 tokens/);
+  assert.match(preview, /Other tool results: ~2 tokens/);
+  assert.match(preview, /Summaries: ~2 tokens/);
+  assert.match(preview, /Compaction checkpoints on this branch: 1/);
+  assert.match(preview, /Handoff staged — \/restart --staged/);
+  assert.doesNotMatch(preview, /private!|summary!|2,000/);
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.sent, []);
+  assert.equal(sm.getBranch().filter((entry) => entry.type === "compaction").length, 1);
+});
+
+test("context inspector distinguishes unknown usage and opaque checkpoints", async () => {
+  const f = await fixture();
+  const kept = f.user();
+  f.ctx.sessionManager.appendCompaction("", kept, 4000, { kind: "openai-codex-native-compaction" });
+  f.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 4096, percent: null });
+  await f.emit("session_compact_failed", { aborted: false });
+  await f.inspect();
+  assert.match(f.reviews[0], /Pi usage unknown.*4,096 tokens/);
+  assert.match(f.reviews[0], /1 \(includes opaque Codex context\)/);
+  assert.match(f.reviews[0], /Last compaction failed/);
+  assert.match(f.reviews[0], /No handoff staged/);
+  await f.inspect("unexpected");
+  assert.match(f.notifications.at(-1)[0], /no arguments/);
+  assert.equal(f.reviews.length, 1);
+});
+
+test("stage invalidation, compaction status and shortcut preserve local state", async () => {
+  const f = await fixture();
+  const status = () => f.status.get("restart-context");
+  await f.emit("session_compact_failed", { aborted: true });
+  assert.equal(status(), undefined);
+  await f.emit("session_compact_failed", { aborted: false });
+  assert.match(status(), /Compaction failed/);
+  await f.emit("session_compact");
+  assert.equal(status(), undefined);
+  for (const event of ["message_start", "session_tree", "session_start", "session_shutdown"]) {
+    await f.stage();
+    assert.match(status(), /Handoff staged/);
+    await f.emit(event, { message: { role: "user" } });
+    assert.equal(status(), undefined);
+    await f.restart("--staged");
+    assert.match(f.notifications.at(-1)[0], /No handoff staged/);
+  }
+  await f.shortcut();
+  assert.equal(f.ctx.ui.getEditorText(), "/restart");
+  f.ctx.ui.setEditorText("");
+  await f.stage();
+  await f.shortcut();
+  assert.equal(f.ctx.ui.getEditorText(), "/restart --staged");
+  f.ctx.ui.setEditorText("unsent draft");
+  await f.shortcut();
+  assert.equal(f.ctx.ui.getEditorText(), "unsent draft");
+  assert.deepEqual(f.reviews, []);
+});

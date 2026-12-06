@@ -24,8 +24,40 @@ Projection is a separate experiment in `pi-context-projection`, not part of this
 package.
 
 At a phase boundary, the model can call `propose_restart`. Run `/restart --staged`
-to review and submit its draft. `/restart [goal]` asks for consent to generate a
-handoff from the retained conversation if there is no draft you want to use.
+to review and submit its draft before sending another message or changing
+branches or sessions. `/restart [goal]` asks for consent to generate a
+handoff from retained conversation text, then lets you edit or cancel the draft
+before sending it in a new session. If the full retained text exceeds the request
+budget, generation uses only the most recent text and discloses that before sending.
+`Ctrl+Shift+R` prepares the staged command when a draft is ready.
+
+Choose a preset to focus a generated handoff:
+
+- `/restart --debug [goal]`: reproduction, observed failure, and next check.
+- `/restart --review [goal]`: change scope, risks, and checks actually run.
+- `/restart --plan [goal]`: constraints, open decisions, and next milestone.
+
+Use at most one preset. You can combine it with `--workspace`, before the goal.
+Use `--` before a literal goal that starts with a recognized flag.
+
+Use `/restart --workspace [goal]` to add a bounded Git status snapshot (branch
+and up to 12 status lines, no file contents) to the review draft in a trusted
+project. The snapshot is collected after generation, so it only goes to the
+model if you leave it in the draft and submit it. If Git status is unavailable,
+you can still review the handoff without it.
+
+After a saved restart, `/context-parent <literal text>` searches the original
+user, assistant, and tool-result text on the exact branch you left, including
+text archived by compaction or omitted from model context by a context edit.
+Search is case-sensitive and shows at most six excerpts in a local preview;
+nothing is sent to the model. Lookup only works in the original restart child
+(not a fork), for restarts made with this version whose parent file is still in
+the same session directory (at most 32 MiB).
+
+Run `/context` for a local view of the active model's context usage estimate,
+rough retained-message counts by category, compaction checkpoints on the active
+branch, and staged handoff state. The category figures reflect the saved session
+projection after compaction and context edits, not the final provider request.
 
 Do not enable the bundle alongside standalone Transparent Compact, VCC, or
 `restart.ts`. During cutover, replace those registrations in one change; the
@@ -49,9 +81,17 @@ npm run verify:pack
 
 The tests use Pi's real loader and an in-memory session. They verify single
 compactor ownership, exact archived text recovery in both modes, and a reviewed
-handoff with the old session as its parent. No provider credentials are needed.
+handoff with the old session as its parent. Restart tests also cover consent,
+request sizing, cancellation, and session changes using a stubbed provider. No
+provider credentials are needed.
 
 `verify:pack` installs a tarball in a disposable directory with lifecycle scripts
 and network access disabled. It checks that Transparent Compact and its skill
 ship in the artifact, while Pi host libraries and local settings do not. It does
 not publish anything.
+
+On Linux, `npm run test:tui` drives both restart paths in a real Pi terminal via
+Python 3's standard library. The test uses an isolated profile, temporary
+sessions, and a loopback stub provider; it never uses real credentials or
+conversation history. CI runs the unit, type, and package checks on Linux and
+Windows, and the TUI smoke tests on Linux.

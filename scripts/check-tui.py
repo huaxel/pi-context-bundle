@@ -1,0 +1,239 @@
+"""Linux PTY smoke tests for the real Pi TUI. Uses only synthetic loopback traffic."""
+
+import fcntl
+import json
+import os
+import pathlib
+import pty
+import re
+import select
+import struct
+import subprocess
+import tempfile
+import termios
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+CONTROL = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])")
+MODEL = "handoff-smoke"
+REVIEW = "Review handoff"
+CONSENT = "Send conversation history for handoff?"
+
+
+class Stub(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        requests = self.server.requests
+        requests.append(request)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def frame(delta, reason=None):
+            data = {
+                "id": "chatcmpl-stub", "object": "chat.completion.chunk",
+                "created": 1, "model": MODEL,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+            }
+            self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
+
+        if self.server.stage and len(requests) == 1:
+            frame({"role": "assistant", "tool_calls": [{
+                "index": 0, "id": "call_staged_fixture", "type": "function",
+                "function": {"name": "propose_restart", "arguments": json.dumps({"handoff": "Staged draft."})},
+            }]})
+            frame({}, "tool_calls")
+        else:
+            if history_request(request):
+                text = "Generated draft."
+            elif any(draft in str(request["messages"][-1].get("content"))
+                     for draft in ("Generated draft. Approved.", "Staged draft. Approved.")):
+                text = "Stub child turn complete."
+            else:
+                text = "Stub parent turn complete."
+            frame({"role": "assistant", "content": text})
+            frame({}, "stop")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+def history_request(request):
+    return any("<conversation-history>" in str(message.get("content")) for message in request["messages"])
+
+
+class Terminal:
+    def __init__(self, fd):
+        self.fd = fd
+        self.output = bytearray()
+
+    def read(self, timeout):
+        if select.select([self.fd], [], [], timeout)[0]:
+            try:
+                self.output.extend(os.read(self.fd, 65536))
+            except OSError as error:
+                raise AssertionError(f"Pi PTY closed:\n{self.text()[-4000:]}") from error
+
+    def text(self):
+        return CONTROL.sub(b"", self.output).decode(errors="replace")
+
+    def expect(self, token):
+        deadline = time.monotonic() + 15
+        while token not in self.text() and time.monotonic() < deadline:
+            self.read(0.1)
+        if token not in self.text():
+            raise AssertionError(f"Missing {token!r} in Pi output:\n{self.text()[-4000:]}")
+
+    def send(self, keys):
+        # Let the previous frame finish, and let Pi distinguish a lone Escape
+        # from a prefix before sending another key sequence.
+        deadline = time.monotonic() + 0.2
+        while time.monotonic() < deadline:
+            self.read(0.025)
+        self.output.clear()
+        os.write(self.fd, keys)
+
+
+@contextmanager
+def running_pi(stage):
+    with ThreadingHTTPServer(("127.0.0.1", 0), Stub) as server, tempfile.TemporaryDirectory() as work:
+        server.stage = stage
+        server.requests = []
+        profile = pathlib.Path(work) / "profile"
+        sessions = pathlib.Path(work) / "sessions"
+        profile.mkdir()
+        sessions.mkdir()
+        config = {"providers": {"smoke": {
+            "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+            "api": "openai-completions", "apiKey": "dummy",
+            "models": [{"id": MODEL, "contextWindow": 4096, "maxTokens": 512}],
+        }}}
+        (profile / "models.json").write_text(json.dumps(config), encoding="utf-8")
+        env = {"PATH": os.environ["PATH"], "HOME": work, "TERM": "xterm-256color", "LANG": "C.UTF-8"}
+        cmd = [
+            str(ROOT / "node_modules/.bin/pi"), "--offline", "--agent-dir", str(profile),
+            "--session-dir", str(sessions), "--model", f"smoke/{MODEL}",
+            "-ne", "-ns", "-np", "-nc", "-na", "--no-mcp", "--no-builtin-tools", "-e", str(ROOT / "index.ts"),
+        ]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        master, slave = pty.openpty()
+        proc = None
+        try:
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+                proc = subprocess.Popen(cmd, cwd=work, env=env, stdin=slave, stdout=slave, stderr=slave,
+                                        start_new_session=True)
+            finally:
+                os.close(slave)
+            terminal = Terminal(master)
+            terminal.expect(MODEL)
+            yield terminal, sessions, server.requests
+        finally:
+            try:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+            finally:
+                os.close(master)
+                server.shutdown()
+
+
+class RestartSmokeTest(unittest.TestCase):
+    def assert_linked_child(self, sessions, handoff):
+        files = {path: [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+                 for path in sessions.glob("*.jsonl")}
+        self.assertEqual(len(files), 2)
+        children = [path for path, entries in files.items() if entries[0].get("parentSession")]
+        self.assertEqual(len(children), 1)
+        child = children[0]
+        self.assertEqual(pathlib.Path(files[child][0]["parentSession"]), (files.keys() - {child}).pop())
+        messages = [e["message"] for e in files[child] if e.get("message", {}).get("role") == "user"]
+        self.assertEqual([m["content"] for m in messages], [[{"type": "text", "text": handoff}]])
+
+    def test_generated_restart(self):
+        with running_pi(stage=False) as (tui, sessions, requests):
+            tui.send(b"/restart\r")
+            tui.expect("No conversation to transfer")
+            tui.send(b"/restart --staged extra\r")
+            tui.expect("no extra arguments")
+            self.assertEqual(requests, [])
+            tui.send(b"Synthetic parent conversation.\r")
+            tui.expect("Stub parent turn complete.")
+            tui.send(b"/restart smoke goal\r")
+            tui.expect(CONSENT)
+            tui.send(b"\x1b")
+            tui.expect("conversation history was not sent")
+            self.assertEqual(len(requests), 1)
+
+            def generate():
+                tui.send(b"/restart --debug smoke goal\r")
+                tui.expect(CONSENT)
+                tui.send(b"\r")
+                tui.expect(REVIEW)
+                tui.expect("Generated draft.")
+
+            generate()
+            tui.send(b"\x1b")
+            generate()  # A second consent/review must still work in the parent.
+            self.assertEqual(len(requests), 3)
+            self.assertEqual(len(list(sessions.glob("*.jsonl"))), 1)
+            tui.send(b" Approved.\r")
+            tui.expect("Stub child turn complete.")
+            self.assertEqual([history_request(req) for req in requests], [False, True, True, False])
+            self.assertIn("Synthetic parent conversation.", str(requests[1]["messages"]))
+            self.assertIn("smallest known reproduction", str(requests[1]["messages"]))
+            self.assertIn("smoke goal", str(requests[1]["messages"]))
+            self.assertNotIn("Synthetic parent conversation.", str(requests[-1]["messages"]))
+            self.assert_linked_child(sessions, "Generated draft. Approved.")
+            tui.send(b"/context-parent Synthetic parent conversation.\r")
+            tui.expect("Parent excerpts")
+            tui.expect("Synthetic parent conversation.")
+            tui.send(b"\r")  # Submitting the preview must only close it.
+            tui.send(b"/context-parent CASE-SENSITIVE-ABSENT\r")
+            tui.expect("No matches on the recorded parent branch")
+            self.assertEqual(len(requests), 4)
+            self.assert_linked_child(sessions, "Generated draft. Approved.")
+
+    def test_staged_restart(self):
+        with running_pi(stage=True) as (tui, sessions, requests):
+            tui.send(b"Stage a synthetic handoff.\r")
+            tui.expect("Stub parent turn complete.")
+            self.assertEqual(len(requests), 2)
+            self.assertTrue(any(m["role"] == "tool" and "Handoff staged" in m["content"]
+                                for m in requests[1]["messages"]))
+
+            def review():
+                tui.send(b"/restart --staged\r")
+                tui.expect(REVIEW)
+                tui.expect("Staged draft.")
+
+            tui.send(b"/context\r")
+            tui.expect("Context inspector")
+            tui.expect("Retained conversation")
+            tui.expect("Handoff staged — /restart --staged")
+            tui.send(b"\r")  # The preview must not send a prompt or consume the draft.
+            review()
+            tui.send(b"\x1b")
+            review()  # Cancelling must preserve the draft without submitting it.
+            self.assertEqual(len(requests), 2)
+            self.assertEqual(len(list(sessions.glob("*.jsonl"))), 1)
+            tui.send(b" Approved.\r")
+            tui.expect("Stub child turn complete.")
+            self.assertEqual([history_request(req) for req in requests], [False, False, False])
+            self.assert_linked_child(sessions, "Staged draft. Approved.")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -34,6 +34,7 @@ async function run(direct) {
   runtime.appendEntry = (...args) => sessionManager.appendCustomEntry(...args);
   const status = new Map();
   const replacement = [];
+  const child = SessionManager.inMemory(process.cwd());
   const parentSession = "/fixture/old-session.jsonl";
   sessionManager.getSessionFile = () => parentSession;
   const ctx = {
@@ -42,6 +43,12 @@ async function run(direct) {
     isIdle: () => true,
     newSession: async (options) => {
       assert.equal(options.parentSession, parentSession);
+      assert.equal(extension.commands.has("context-parent"), true);
+      await options.setup(child);
+      assert.deepEqual(child.getBranch().at(-1)?.data, {
+        sessionId: sessionManager.getSessionId(), leaf: sessionManager.getLeafId(), childId: child.getSessionId(),
+      });
+      assert.equal(child.getBranch().at(-1)?.customType, "pi-context-bundle:restart-parent");
       await options.withSession({ async sendUserMessage(text) { replacement.push(text); } });
       return { cancelled: false };
     },
