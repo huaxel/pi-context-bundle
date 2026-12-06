@@ -2,7 +2,7 @@
 
 ## 0.2.0
 
-- **`/context`** — local view of Pi's usage estimate, rough retained-message counts, compaction checkpoints on the branch, and staged handoff state.
+- **`/context`** — local view of Pi's usage estimate, rough retained-message counts, compaction checkpoints, staged handoff state, and whether the retained history would fit a handoff request for the active model.
 - **`/context-parent <text>` and the `parent_lookup` tool** — verbatim search of the session a restart replaced, including text archived by compaction. Searches only the recorded branch, stays in the session directory, and handles long sessions by streaming (up to 512 MiB / 400,000 entries). Matching is literal and ignores case.
 - **`/restart` presets** — `--debug`, `--review`, and `--plan` change what a generated handoff emphasises; the consent and review steps are unchanged.
 - **`/restart --workspace`** — adds a bounded Git branch/status snapshot (no file contents) to the review draft. It is collected after generation, so it reaches the model only if you keep it and submit.

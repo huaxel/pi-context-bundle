@@ -261,6 +261,7 @@ class RestartSmokeTest(unittest.TestCase):
             tui.send(b"/context\r")
             tui.expect("Context inspector")
             tui.expect("Retained conversation")
+            tui.expect("Handoff readiness")
             tui.expect("Handoff staged — /restart --staged")
             tui.send(b"\r")  # The preview must not send a prompt or consume the draft.
             review()
