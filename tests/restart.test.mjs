@@ -534,3 +534,44 @@ test("inspector reports whether the retained history would fit a handoff", async
   await noModel.inspect();
   assert.match(noModel.reviews.at(-1), /no active model/);
 });
+
+test("inspector readiness matches the history the handoff actually sends", async () => {
+  const usage = { tokens: 1024, contextWindow: 4096, percent: 25 };
+  const readReadiness = (preview) => {
+    const match = /Handoff readiness: ~([\d,]+) of ~([\d,]+) tokens of retained conversation/.exec(preview);
+    assert.ok(match, `readiness line missing from: ${preview.slice(0, 200)}`);
+    return { included: Number(match[1].replaceAll(",", "")), budget: Number(match[2].replaceAll(",", "")) };
+  };
+  const historyOf = (request) => {
+    const text = request.messages[0].content[0].text;
+    const match = /<conversation-history>\n([\s\S]*?)\n<\/conversation-history>/.exec(text);
+    assert.ok(match, "history block missing");
+    return match[1];
+  };
+  const sample = Array.from({ length: 30 }, (_, index) => `Step ${index} decided something with ${"x".repeat(400)}`);
+
+  const small = await fixture();
+  small.ctx.getContextUsage = () => usage;
+  for (const message of sample.slice(0, 2)) small.user(message);
+  await small.inspect();
+  const smallPreview = small.reviews.at(-1);
+  const smallReadiness = readReadiness(smallPreview);
+  await small.restart();
+  const smallHistory = historyOf(small.requests.at(-1)[1]);
+  assert.match(smallPreview, /fit entirely/);
+  assert.equal(smallReadiness.included, Math.round(Buffer.byteLength(smallHistory) / 3));
+
+  const large = await fixture();
+  large.ctx.getContextUsage = () => usage;
+  for (const message of sample) large.user(message);
+  await large.inspect();
+  const largePreview = large.reviews.at(-1);
+  const largeReadiness = readReadiness(largePreview);
+  assert.match(largePreview, /older text would be omitted/);
+  await large.restart();
+  const largeHistory = historyOf(large.requests.at(-1)[1]);
+  assert.match(largeHistory, /^\[Earlier retained history omitted to fit the context window\.\]/);
+  const sent = Math.round(Buffer.byteLength(largeHistory) / 3);
+  assert.ok(sent <= largeReadiness.budget, "sent history stays within the reported budget");
+  assert.ok(sent >= largeReadiness.budget * 0.9, "truncation fills the reported budget instead of stopping early");
+});
