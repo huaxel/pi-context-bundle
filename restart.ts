@@ -321,7 +321,12 @@ export default function (pi: ExtensionAPI) {
       };
       async function reviewAndStart(handoff: string, isCurrent: () => boolean) {
         const text = await ctx.ui.editor("Review handoff — submitting sends it to the model in a new session", handoff);
-        if (text === undefined || !isCurrent()) return;
+        if (text === undefined) {
+          // A cancelled review must be visible; otherwise the session looks unchanged for no stated reason.
+          if (isCurrent()) ctx.ui.notify("Handoff review cancelled; no new session started.", "info");
+          return;
+        }
+        if (!isCurrent()) return;
         const ui = ctx.ui;
         const prompt = text.trim();
         if (!prompt) {
