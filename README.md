@@ -77,11 +77,25 @@ pinned Transparent Compact implementation remains a dependency here.
 
 ## Project-scoped trial with your normal tools
 
-On this machine, the ignored `.pi/settings.json` in this checkout enables the
-bundle when this directory is trusted in Pi. It masks standalone Transparent
-Compact, VCC, `restart.ts`, and `context-projection.ts` only in this project. To
-try the bundled profile, run `pi` here without `-ne` and review Pi's trust prompt
-if shown. Other working directories keep their existing settings.
+With this project trusted, a project-local `.pi/settings.json` makes Pi load the
+bundle from this checkout instead of any globally installed copy:
+
+```sh
+cp .pi/settings.example.json .pi/settings.json   # enable the trial here
+pi                                              # accept Pi's trust prompt if shown
+rm .pi/settings.json                            # end the trial
+```
+
+`.pi/settings.json` is git-ignored, so the trial stays local to this checkout;
+other working directories keep their existing settings. `pi -a` grants trust for
+a single run without the prompt.
+
+If you also have Transparent Compact or VCC installed globally, add them to the
+template as empty-extension masks so two compactors never load at once:
+
+```json
+{ "source": "npm:@foliox/transparent-compact-pi@0.13.5", "extensions": [], "skills": [] }
+```
 
 ## Checks
 
