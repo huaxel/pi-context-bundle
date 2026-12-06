@@ -198,6 +198,23 @@ function contextCategory(message: AgentMessage): string | undefined {
   }
 }
 
+const DEFAULT_GOAL = "Continue from where we left off.";
+
+/** The request shape, output cap, and byte budget a restart would use for this model. */
+function handoffPlan(model: { contextWindow: number; maxTokens?: number }, goalInput = "", preset?: Preset) {
+  const goal = goalInput || DEFAULT_GOAL;
+  const systemPrompt = preset
+    ? `${SYSTEM_PROMPT}\n\nHandoff emphasis: ${PRESETS[preset]} Include only details supported by the source; say when a key detail is missing.`
+    : SYSTEM_PROMPT;
+  const requestText = (history: string) => `<conversation-history>\n${history}\n</conversation-history>\n\n<goal>\n${goal}\n</goal>`;
+  const maxTokens = Math.min(MAX_GENERATION_TOKENS, model.maxTokens ?? MAX_GENERATION_TOKENS, Math.floor(model.contextWindow / 4));
+  // Budget in bytes, converted from the tokens the window leaves once output
+  // and request framing are reserved.
+  const budget = (model.contextWindow - maxTokens - REQUEST_OVERHEAD_TOKENS) * BYTES_PER_TOKEN
+    - Buffer.byteLength(systemPrompt) - Buffer.byteLength(requestText(""));
+  return { goal, systemPrompt, requestText, maxTokens, budget };
+}
+
 export default function (pi: ExtensionAPI) {
   let contextRevision = 0;
   let staged: { sessionId: string; handoff: string } | undefined;
@@ -292,6 +309,16 @@ export default function (pi: ExtensionAPI) {
       }
       const breakdown = [...totals].sort(([a, x], [b, y]) => y - x || a.localeCompare(b))
         .map(([category, tokens]) => `${category}: ~${count(tokens)} tokens`);
+      const model = ctx.model;
+      const messages = sm.buildSessionProjection().messages;
+      const plan = model ? handoffPlan(model) : undefined;
+      const history = plan && Number.isSafeInteger(plan.budget) && plan.budget > 0
+        ? serializeRecentHistory(messages, plan.budget) : undefined;
+      const readiness = !model ? ["Handoff readiness: no active model."]
+        : !history ? ["Handoff readiness: the model's window is too small for a textual handoff."]
+        : [`Handoff readiness: ~${count(Math.round(Buffer.byteLength(history.text) / BYTES_PER_TOKEN))} of`
+          + ` ~${count(Math.round(plan!.budget / BYTES_PER_TOKEN))} tokens of retained conversation`
+          + `${history.truncated ? " — older text would be omitted from the handoff request." : " fit entirely."}`];
       const checkpoints = sm.getBranch().filter((entry) => entry.type === "compaction");
       const native = hasNativeCodexCheckpoint(checkpoints) ? " (includes opaque Codex context)" : "";
       await ctx.ui.editor("Context inspector — local only; Enter and Esc both close", [
@@ -301,6 +328,7 @@ export default function (pi: ExtensionAPI) {
         ...(breakdown.length ? breakdown : ["No retained message text counted."]),
         "Excludes system prompt, tool definitions, provider framing, and opaque checkpoints; not a request-size breakdown.",
         "",
+        ...readiness,
         `Compaction checkpoints on this branch: ${checkpoints.length}${native}`,
         ...(compactionFailed ? ["Last compaction failed; /restart is available."] : []),
         staged?.sessionId === sm.getSessionId() ? "Handoff staged — /restart --staged" : "No handoff staged.",
@@ -449,14 +477,7 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify("No model selected", "error");
         return;
       }
-      const goal = options.goal || "Continue from where we left off.";
-      const systemPrompt = options.preset ? `${SYSTEM_PROMPT}\n\nHandoff emphasis: ${PRESETS[options.preset]} Include only details supported by the source; say when a key detail is missing.` : SYSTEM_PROMPT;
-      const requestText = (history: string) => `<conversation-history>\n${history}\n</conversation-history>\n\n<goal>\n${goal}\n</goal>`;
-      const maxTokens = Math.min(MAX_GENERATION_TOKENS, model.maxTokens, Math.floor(model.contextWindow / 4));
-      // Budget in bytes, converted from the tokens the window leaves once output
-      // and request framing are reserved.
-      const budget = (model.contextWindow - maxTokens - REQUEST_OVERHEAD_TOKENS) * BYTES_PER_TOKEN
-        - Buffer.byteLength(systemPrompt) - Buffer.byteLength(requestText(""));
+      const { goal, systemPrompt, requestText, maxTokens, budget } = handoffPlan(model, options.goal, options.preset);
       if (!Number.isSafeInteger(budget) || budget <= Buffer.byteLength(HISTORY_OMITTED) || !(maxTokens > 0)) {
         ctx.ui.notify("The selected model's context window is too small for this handoff. Try a shorter goal or /restart --staged.", "error");
         return;

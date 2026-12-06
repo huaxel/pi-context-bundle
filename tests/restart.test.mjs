@@ -515,3 +515,22 @@ test("pins are bounded, sanitized, and rejected when empty", async () => {
   await f.pin("one too many");
   assert.match(f.notifications.at(-1)[0], /At most 10 pinned/);
 });
+
+test("inspector reports whether the retained history would fit a handoff", async () => {
+  const usage = () => ({ tokens: 1024, contextWindow: 4096, percent: 25 });
+  const f = await fixture();
+  f.ctx.getContextUsage = usage;
+  f.user("Short request");
+  await f.inspect();
+  assert.match(f.reviews.at(-1), /Handoff readiness: ~[\d,]+ of ~[\d,]+ tokens of retained conversation fit entirely\./);
+  const bigger = await fixture();
+  bigger.ctx.getContextUsage = usage;
+  bigger.user("A".repeat(20_000));
+  await bigger.inspect();
+  assert.match(bigger.reviews.at(-1), /older text would be omitted from the handoff request\./);
+  const noModel = await fixture();
+  noModel.ctx.getContextUsage = usage;
+  noModel.ctx.model = undefined;
+  await noModel.inspect();
+  assert.match(noModel.reviews.at(-1), /no active model/);
+});
