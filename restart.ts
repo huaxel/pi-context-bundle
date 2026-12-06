@@ -110,6 +110,8 @@ async function workspaceSnapshot(cwd: string) {
     ...(changes.length > 12 ? [`    … ${changes.length - 12} more status lines`] : []),
   ].join("\n");
 }
+const MAX_PINS = 10;
+const MAX_PIN_CHARS = 300;
 const MAX_GENERATION_TOKENS = 2_048;
 const REQUEST_OVERHEAD_TOKENS = 256;
 // Bytes per token for the history budget. English text and code run about four
@@ -199,6 +201,7 @@ function contextCategory(message: AgentMessage): string | undefined {
 export default function (pi: ExtensionAPI) {
   let contextRevision = 0;
   let staged: { sessionId: string; handoff: string } | undefined;
+  let pins: string[] = [];
   let compactionFailed = false;
 
   function updateStatus(ctx: ExtensionContext) {
@@ -208,9 +211,21 @@ export default function (pi: ExtensionAPI) {
       : compactionFailed ? "Compaction failed — /restart available" : undefined);
   }
 
+  /** Pinned constraints ride the reviewed draft, never the generation request. */
+  function withPins(handoff: string) {
+    if (!pins.length) return handoff;
+    const section = ["", "## Pinned constraints", ...pins.map((pin) => `- ${pin}`)].join("\n");
+    return `${handoff.replace(/\s+$/, "")}${section}`;
+  }
+
+  function normalizePin(text: string) {
+    return text.replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim();
+  }
+
   function reset(ctx: ExtensionContext) {
     contextRevision++;
     staged = undefined;
+    pins = [];
     compactionFailed = false;
     updateStatus(ctx);
   }
@@ -293,6 +308,52 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.registerCommand("pin", {
+    description: "Pin a constraint onto the reviewed handoff draft (session only; never injected elsewhere)",
+    handler: async (args, ctx) => {
+      if (ctx.mode !== "tui") {
+        ctx.ui.notify("/pin requires interactive mode", "error");
+        return;
+      }
+      const input = args.trim();
+      if (input === "--clear") {
+        if (!pins.length) {
+          ctx.ui.notify("No pinned constraints to clear.", "info");
+          return;
+        }
+        const count = pins.length;
+        pins = [];
+        ctx.ui.notify(`Cleared ${count} pinned constraint${count === 1 ? "" : "s"}.`, "info");
+        return;
+      }
+      if (!input) {
+        await ctx.ui.editor("Pinned constraints — added to the next reviewed handoff draft", pins.length
+          ? pins.map((pin, index) => `${index + 1}. ${pin}`).join("\n")
+          : "No pinned constraints. Use /pin <text> to add one.");
+        return;
+      }
+      const pin = normalizePin(input.startsWith("-- ") ? input.slice(3) : input);
+      if (!pin) {
+        ctx.ui.notify("Usage: /pin <constraint up to 300 characters>", "info");
+        return;
+      }
+      if (pin.length > MAX_PIN_CHARS) {
+        ctx.ui.notify(`Pinned constraints are limited to ${MAX_PIN_CHARS} characters.`, "error");
+        return;
+      }
+      if (pins.includes(pin)) {
+        ctx.ui.notify("That constraint is already pinned.", "info");
+        return;
+      }
+      if (pins.length === MAX_PINS) {
+        ctx.ui.notify(`At most ${MAX_PINS} pinned constraints. Clear one with /pin --clear.`, "error");
+        return;
+      }
+      pins.push(pin);
+      ctx.ui.notify(`Pinned (${pins.length}/${MAX_PINS}). It will appear in the next handoff review.`, "info");
+    },
+  });
+
   /* ── /restart command ── */
   pi.registerCommand("restart", {
     description: "Generate a reviewed handoff (--debug, --review, --plan, --workspace, --model) or review a draft (--staged)",
@@ -326,7 +387,7 @@ export default function (pi: ExtensionAPI) {
         return false;
       };
       async function reviewAndStart(handoff: string, isCurrent: () => boolean) {
-        const text = await ctx.ui.editor("Review handoff — submitting sends it to the model in a new session", handoff);
+        const text = await ctx.ui.editor("Review handoff — submitting sends it to the model in a new session", withPins(handoff));
         if (text === undefined) {
           // A cancelled review must be visible; otherwise the session looks unchanged for no stated reason.
           if (isCurrent()) ctx.ui.notify("Handoff review cancelled; no new session started.", "info");
