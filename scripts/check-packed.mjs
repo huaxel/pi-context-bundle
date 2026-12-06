@@ -28,12 +28,12 @@ try {
   assert.equal(extensions.length, 1);
   const [bundle] = extensions;
   assert.equal(bundle.handlers.get("session_before_compact")?.length, 1);
-  assert.ok(bundle.tools.has("context_lookup") && bundle.tools.has("propose_restart"));
-  assert.ok(bundle.commands.has("restart"));
+  assert.ok(bundle.tools.has("context_lookup") && bundle.tools.has("propose_restart") && bundle.tools.has("parent_lookup"));
+  assert.ok(bundle.commands.has("restart") && bundle.commands.has("context") && bundle.commands.has("context-parent"));
   const [discover] = bundle.handlers.get("resources_discover");
   const resources = await discover({ type: "resources_discover", reason: "startup" });
   assert.match(readFileSync(resources.skillPaths[0], "utf8"), /name: context-retrieval/);
-  console.log("Packed bundle installs offline, loads one compaction handler, and resolves its recovery skill");
+  console.log("Packed bundle installs offline, loads one compaction handler, registers restart tooling, and resolves its recovery skill");
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

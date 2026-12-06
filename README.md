@@ -3,7 +3,9 @@
 One extension for verbatim checkpoints, recovery, and user-reviewed session
 handoffs. Transparent Compact owns compaction and recovery; this package adds
 `/restart` and a `propose_restart` tool that can draft, but never start, a new
-session. No VCC, request projection, or automatic restarts are included.
+session, plus local inspection (`/context`) and parent-session recovery
+(`/context-parent`, `parent_lookup`). No VCC, request projection, or automatic
+restarts are included.
 
 ## Local trial
 
@@ -54,10 +56,14 @@ you can still review the handoff without it.
 After a saved restart, `/context-parent <literal text>` searches the original
 user, assistant, and tool-result text on the exact branch you left, including
 text archived by compaction or omitted from model context by a context edit.
-Search is case-sensitive and shows at most six excerpts in a local preview;
-nothing is sent to the model. Lookup only works in the original restart child
-(not a fork), for restarts made with this version whose parent file is still in
-the same session directory (at most 32 MiB).
+Search is literal and ignores case, and shows at most six excerpts in a local
+preview; nothing is sent to the model. In that new session the model can also
+call `parent_lookup` with the same search when you ask it to recover an exact
+earlier detail: it returns verbatim excerpts with a source note, never a
+summary, and each call appears in the transcript as a tool call. Neither path
+follows more than the one recorded parent. Lookup only works in the original
+restart child (not a fork), for restarts made with this version whose parent
+file is still in the same session directory (at most 32 MiB).
 
 Run `/context` for a local view of the active model's context usage estimate,
 rough retained-message counts by category, compaction checkpoints on the active
