@@ -9,6 +9,7 @@
 - **`/restart --model <provider/id>`** — draft with a specific configured model, using its context limits and naming it in the consent dialog. The active and replacement sessions keep their own model.
 - **Handoff safeguards** — invalid input is rejected before consent, history is bounded by the model's window, every handoff requires an editable review before a session switch, and a changed conversation aborts submission instead of replacing the wrong session.
 - **More history fits** — the handoff budget counts tokens rather than bytes, so roughly three times more retained text fits in the same window.
+- **`/pin <constraint>`** keeps constraints verbatim across a restart by appending them to the reviewed draft (never to the generation request or compaction).
 - **`Ctrl+Shift+R`** prepares `/restart --staged` when a draft is already staged.
 - **Visible cancellation** — closing the review editor now reports that no session was started.
 

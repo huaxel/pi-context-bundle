@@ -3,8 +3,9 @@
 One extension for verbatim checkpoints, recovery, and user-reviewed session
 handoffs. Transparent Compact owns compaction and recovery; this package adds
 `/restart` and a `propose_restart` tool that can draft, but never start, a new
-session, plus local inspection (`/context`) and parent-session recovery
-(`/context-parent`, `parent_lookup`). No VCC, request projection, or automatic
+session, plus local inspection (`/context`), parent-session recovery
+(`/context-parent`, `parent_lookup`), and session-scoped pinned constraints
+(`/pin`). No VCC, request projection, or automatic
 restarts are included.
 
 ## Local trial
@@ -41,6 +42,13 @@ Choose a preset to focus a generated handoff:
 
 Use at most one preset. You can combine it with `--workspace`, before the goal.
 Use `--` before a literal goal that starts with a recognized flag.
+
+Use `/pin <constraint>` to keep a constraint verbatim across a restart. Pinned
+text is appended to the handoff draft as `## Pinned constraints`, so you see and
+edit it in review. It is deliberately not part of the generation request, and it
+is never injected into compaction or normal turns; `/pin` alone shows the list,
+`/pin --clear` drops it; `/pin -- --clear` pins that literal text. Pins are session-scoped and cleared when the session
+changes or a restart completes.
 
 Use `/restart --model <provider/id> [goal]` to draft with a different configured
 model. This uses its context limits and names it in the consent dialog. It does

@@ -57,6 +57,7 @@ async function fixture(options = {}) {
     user: (content = "Previous request") => ctx.sessionManager.appendMessage({ role: "user", content, timestamp: Date.now() }),
     restart: (args = "") => extension.commands.get("restart").handler(args, ctx),
     inspect: (args = "") => extension.commands.get("context").handler(args, ctx),
+    pin: (args = "") => extension.commands.get("pin").handler(args, ctx),
     stage: () => extension.tools.get("propose_restart").definition.execute("stage", { handoff: "Staged draft" }, undefined, undefined, ctx),
     emit: async (type, data) => {
       for (const handler of extension.handlers.get(type)) await handler({ type, ...data }, ctx);
@@ -456,4 +457,61 @@ test("a new session starts only after accepted consent and a non-empty reviewed 
       assert.match(doc, expected, `${label} notice was: ${doc}`);
     }
   }
+});
+
+test("pinned constraints reach the reviewed draft but never the generation request", async () => {
+  const f = await fixture();
+  f.user("Earlier work on the parser");
+  await f.pin("Stay offline-safe.");
+  await f.pin("  Do not touch   vendor/  ");
+  await f.pin("Stay offline-safe.");
+  await f.pin("disposable");
+  await f.pin("--clear");
+  await f.pin("Stay offline-safe.");
+  assert.match(f.notifications.at(-1)[0], /Pinned \(1\/10\)/);
+  await f.pin();
+  assert.match(f.reviews.at(-1), /Stay offline-safe\./);
+  assert.doesNotMatch(f.reviews.at(-1), /disposable/);
+
+  await f.restart();
+  const draft = f.reviews.at(-1);
+  assert.match(draft, /## Pinned constraints\n- Stay offline-safe\./);
+  const request = f.requests[0][1];
+  assert.doesNotMatch(request.messages[0].content[0].text, /Pinned constraints|offline-safe/);
+  assert.match(f.sent[0].text, /## Pinned constraints\n- Stay offline-safe\./);
+});
+
+test("pins apply to a staged draft and are cleared by the session reset", async () => {
+  const f = await fixture();
+  f.user("Stage work");
+  await f.pin("Keep the public API stable.");
+  await f.stage();
+  await f.restart("--staged");
+  assert.match(f.reviews.at(-1), /## Pinned constraints\n- Keep the public API stable\./);
+  assert.match(f.sent[0].text, /Keep the public API stable\./);
+  await f.emit("session_start", {});
+  await f.pin();
+  assert.match(f.reviews.at(-1), /No pinned constraints/);
+});
+
+test("pins are bounded, sanitized, and rejected when empty", async () => {
+  const f = await fixture();
+  await f.pin("   ");
+  assert.match(f.reviews.at(-1), /No pinned constraints/);
+  await f.pin("\u0001\u0002");
+  assert.match(f.notifications.at(-1)[0], /Usage: \/pin/);
+  await f.pin("x".repeat(301));
+  assert.match(f.notifications.at(-1)[0], /300 characters/);
+  await f.pin(`keep\u0000this`);
+  assert.match(f.notifications.at(-1)[0], /Pinned \(1\/10\)/);
+  await f.pin();
+  assert.match(f.reviews.at(-1), /keep this/);
+  assert.doesNotMatch(f.reviews.at(-1), /\u001b/);
+  await f.pin("-- --clear");
+  assert.match(f.notifications.at(-1)[0], /Pinned \(2\/10\)/);
+  await f.pin();
+  assert.match(f.reviews.at(-1), /2\. --clear/);
+  for (let index = 2; index < 10; index++) await f.pin(`constraint ${index}`);
+  await f.pin("one too many");
+  assert.match(f.notifications.at(-1)[0], /At most 10 pinned/);
 });
