@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CONTROL = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])")
 MODEL = "handoff-smoke"
+DRAFT_MODEL = "handoff-draft"
 REVIEW = "Review handoff"
 CONSENT = "Send conversation history for handoff?"
 
@@ -42,7 +43,7 @@ class Stub(BaseHTTPRequestHandler):
         def frame(delta, reason=None):
             data = {
                 "id": "chatcmpl-stub", "object": "chat.completion.chunk",
-                "created": 1, "model": MODEL,
+                "created": 1, "model": request["model"],
                 "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
             }
             self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
@@ -111,11 +112,11 @@ def running_pi(stage):
         sessions = pathlib.Path(work) / "sessions"
         profile.mkdir()
         sessions.mkdir()
-        config = {"providers": {"smoke": {
+        config = {"providers": {provider: {
             "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
             "api": "openai-completions", "apiKey": "dummy",
-            "models": [{"id": MODEL, "contextWindow": 4096, "maxTokens": 512}],
-        }}}
+            "models": [{"id": model, "contextWindow": 4096, "maxTokens": 512}],
+        } for provider, model in (("smoke", MODEL), ("draft", DRAFT_MODEL))}}
         (profile / "models.json").write_text(json.dumps(config), encoding="utf-8")
         env = {"PATH": os.environ["PATH"], "HOME": work, "TERM": "xterm-256color", "LANG": "C.UTF-8"}
         cmd = [
@@ -178,8 +179,9 @@ class RestartSmokeTest(unittest.TestCase):
             self.assertEqual(len(requests), 1)
 
             def generate():
-                tui.send(b"/restart --debug smoke goal\r")
+                tui.send(f"/restart --debug --model draft/{DRAFT_MODEL} smoke goal\r".encode())
                 tui.expect(CONSENT)
+                tui.expect(f"draft/{DRAFT_MODEL}")
                 tui.send(b"\r")
                 tui.expect(REVIEW)
                 tui.expect("Generated draft.")
@@ -192,6 +194,7 @@ class RestartSmokeTest(unittest.TestCase):
             tui.send(b" Approved.\r")
             tui.expect("Stub child turn complete.")
             self.assertEqual([history_request(req) for req in requests], [False, True, True, False])
+            self.assertEqual([req["model"] for req in requests], [MODEL, DRAFT_MODEL, DRAFT_MODEL, MODEL])
             self.assertIn("Synthetic parent conversation.", str(requests[1]["messages"]))
             self.assertIn("smallest known reproduction", str(requests[1]["messages"]))
             self.assertIn("smoke goal", str(requests[1]["messages"]))

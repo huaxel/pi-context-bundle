@@ -40,6 +40,11 @@ Choose a preset to focus a generated handoff:
 Use at most one preset. You can combine it with `--workspace`, before the goal.
 Use `--` before a literal goal that starts with a recognized flag.
 
+Use `/restart --model <provider/id> [goal]` to draft with a different configured
+model. This uses its context limits and names it in the consent dialog. It does
+not change the active or replacement session's model selection. An unknown
+model is rejected rather than falling back to the current model.
+
 Use `/restart --workspace [goal]` to add a bounded Git status snapshot (branch
 and up to 12 status lines, no file contents) to the review draft in a trusted
 project. The snapshot is collected after generation, so it only goes to the
