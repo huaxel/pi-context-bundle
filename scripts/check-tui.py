@@ -54,9 +54,19 @@ class Stub(BaseHTTPRequestHandler):
                 "function": {"name": "propose_restart", "arguments": json.dumps({"handoff": "Staged draft."})},
             }]})
             frame({}, "tool_calls")
+        elif self.server.tool_lookup and request["messages"][-1].get("role") == "user" \
+                and "Approved." in str(request["messages"][-1].get("content")):
+            # The real child session must recover the parent transcript through the tool.
+            frame({"role": "assistant", "tool_calls": [{
+                "index": 0, "id": "call_parent_lookup", "type": "function",
+                "function": {"name": "parent_lookup", "arguments": json.dumps({"query": "SYNTHETIC PARENT"})},
+            }]})
+            frame({}, "tool_calls")
         else:
             if history_request(request):
                 text = "Generated draft."
+            elif any(m.get("role") == "tool" and "parent_lookup" in str(m) for m in request["messages"]):
+                text = "Stub child turn complete."
             elif any(draft in str(request["messages"][-1].get("content"))
                      for draft in ("Generated draft. Approved.", "Staged draft. Approved.")):
                 text = "Stub child turn complete."
@@ -104,9 +114,10 @@ class Terminal:
 
 
 @contextmanager
-def running_pi(stage):
+def running_pi(stage, tool_lookup=False):
     with ThreadingHTTPServer(("127.0.0.1", 0), Stub) as server, tempfile.TemporaryDirectory() as work:
         server.stage = stage
+        server.tool_lookup = tool_lookup
         server.requests = []
         profile = pathlib.Path(work) / "profile"
         sessions = pathlib.Path(work) / "sessions"
@@ -164,7 +175,7 @@ class RestartSmokeTest(unittest.TestCase):
         self.assertEqual([m["content"] for m in messages], [[{"type": "text", "text": handoff}]])
 
     def test_generated_restart(self):
-        with running_pi(stage=False) as (tui, sessions, requests):
+        with running_pi(stage=False, tool_lookup=True) as (tui, sessions, requests):
             tui.send(b"/restart\r")
             tui.expect("No conversation to transfer")
             tui.send(b"/restart --staged extra\r")
@@ -193,20 +204,24 @@ class RestartSmokeTest(unittest.TestCase):
             self.assertEqual(len(list(sessions.glob("*.jsonl"))), 1)
             tui.send(b" Approved.\r")
             tui.expect("Stub child turn complete.")
-            self.assertEqual([history_request(req) for req in requests], [False, True, True, False])
-            self.assertEqual([req["model"] for req in requests], [MODEL, DRAFT_MODEL, DRAFT_MODEL, MODEL])
+            self.assertEqual([history_request(req) for req in requests], [False, True, True, False, False])
+            self.assertEqual([req["model"] for req in requests], [MODEL, DRAFT_MODEL, DRAFT_MODEL, MODEL, MODEL])
             self.assertIn("Synthetic parent conversation.", str(requests[1]["messages"]))
             self.assertIn("smallest known reproduction", str(requests[1]["messages"]))
             self.assertIn("smoke goal", str(requests[1]["messages"]))
-            self.assertNotIn("Synthetic parent conversation.", str(requests[-1]["messages"]))
+            self.assertNotIn("Synthetic parent conversation.", str(requests[3]["messages"]))
+            # The child recovered the sealed parent transcript through the tool.
+            tool_reply = str(requests[4]["messages"])
+            self.assertIn("Verbatim excerpts from the session this one replaced", tool_reply)
+            self.assertIn("Synthetic parent conversation.", tool_reply)
             self.assert_linked_child(sessions, "Generated draft. Approved.")
             tui.send(b"/context-parent Synthetic parent conversation.\r")
             tui.expect("Parent excerpts")
             tui.expect("Synthetic parent conversation.")
             tui.send(b"\r")  # Submitting the preview must only close it.
-            tui.send(b"/context-parent CASE-SENSITIVE-ABSENT\r")
+            tui.send(b"/context-parent ABSENT-TOKEN\r")
             tui.expect("No matches on the recorded parent branch")
-            self.assertEqual(len(requests), 4)
+            self.assertEqual(len(requests), 5)
             self.assert_linked_child(sessions, "Generated draft. Approved.")
 
     def test_staged_restart(self):

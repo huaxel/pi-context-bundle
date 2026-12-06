@@ -49,7 +49,12 @@ async function fixture(t) {
   const { extensions, errors } = await loadExtensions([path], dir);
   assert.deepEqual(errors, []);
   const handler = extensions[0].commands.get("context-parent").handler;
-  return { parent, parentEntries, write, setChild, previews, notices, run: (query) => handler(query, ctx) };
+  const tool = extensions[0].tools.get("parent_lookup").definition.execute;
+  return {
+    parent, parentEntries, write, setChild, previews, notices,
+    run: (query) => handler(query, ctx),
+    lookup: (query, signal) => tool("call", { query }, signal, undefined, ctx),
+  };
 }
 
 test("parent lookup searches literal text on only the recorded ancestor branch", async (t) => {
@@ -59,9 +64,35 @@ test("parent lookup searches literal text on only the recorded ancestor branch",
   assert.match(f.previews[0], /MARK: exact line\ncafé & ✓/);
   assert.doesNotMatch(f.previews[0], /sibling|appended|private|summary|\x1b/);
   await f.run("mark");
+  assert.equal(f.previews.length, 2);
+  assert.match(f.previews[1], /MARK: exact line/);
   await f.run(".*");
-  assert.equal(f.previews.length, 1);
+  assert.equal(f.previews.length, 2);
   assert.ok(f.notices.every((message) => message.includes("No matches")));
+});
+
+test("parent_lookup returns bounded excerpts to the model with provenance", async (t) => {
+  const f = await fixture(t);
+  const result = await f.lookup("mark");
+  const text = result.content[0].text;
+  assert.match(text, /^Verbatim excerpts from the session this one replaced/);
+  assert.match(text, /toolResult\nMARK: exact line/);
+  assert.doesNotMatch(text, /sibling|appended|private|summary/);
+  assert.equal(result.details.parentSessionId, "parent");
+  assert.match((await f.lookup("[.*]")).content[0].text, /No match/);
+  await f.setChild(f.parent, { sessionId: "parent", leaf: "missing" });
+  assert.match((await f.lookup("MARK")).content[0].text, /Parent lookup unavailable\. The recorded parent branch/);
+  await f.setChild(f.parent, { sessionId: "parent", leaf: "left", childId: "copied" });
+  assert.match((await f.lookup("MARK")).content[0].text, /No recorded restart parent/);
+  assert.deepEqual(f.previews, []);
+});
+
+test("parent_lookup aborts instead of returning excerpts after cancellation", async (t) => {
+  const f = await fixture(t);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(f.lookup("MARK", controller.signal), { name: "AbortError" });
+  assert.deepEqual(f.previews, []);
 });
 
 test("parent preview is bounded to the newest six matching blocks", async (t) => {
