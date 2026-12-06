@@ -97,6 +97,8 @@ template as empty-extension masks so two compactors never load at once:
 { "source": "npm:@foliox/transparent-compact-pi@0.13.5", "extensions": [], "skills": [] }
 ```
 
+What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
+
 ## Checks
 
 ```sh

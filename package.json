@@ -1,6 +1,6 @@
 {
   "name": "@juanbenjumea/pi-context-bundle",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "One Pi extension for verbatim checkpoints, recovery, and user-reviewed session handoffs",
   "type": "module",
   "license": "MIT",
@@ -44,7 +44,8 @@
     "restart.ts",
     "parent-context.ts",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "bundleDependencies": [
     "@foliox/transparent-compact-pi"
