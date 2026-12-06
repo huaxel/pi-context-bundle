@@ -45,7 +45,10 @@ const PRESETS = {
 } as const;
 
 type Preset = keyof typeof PRESETS;
-type RestartArgs = { mode: "staged" } | { mode: "generated"; goal: string; workspace: boolean; preset?: Preset } | { error: string };
+type ModelRef = { provider: string; id: string };
+type RestartArgs = { mode: "staged" }
+  | { mode: "generated"; goal: string; workspace: boolean; preset?: Preset; draftModel?: ModelRef }
+  | { error: string };
 
 function parseRestartArgs(input: string): RestartArgs {
   let goal = input.trim();
@@ -53,6 +56,7 @@ function parseRestartArgs(input: string): RestartArgs {
   if (/^--staged\s/.test(goal)) return { error: "Usage: /restart --staged (no extra arguments)" };
   let workspace = false;
   let preset: Preset | undefined;
+  let draftModel: ModelRef | undefined;
   while (goal) {
     const option = goal.split(/\s/, 1)[0];
     if (option === "--") {
@@ -60,6 +64,18 @@ function parseRestartArgs(input: string): RestartArgs {
       break;
     }
     if (option === "--staged") return { error: "Generated handoff options cannot be combined with --staged." };
+    if (option === "--model") {
+      if (draftModel) return { error: "Specify --model at most once." };
+      const rest = goal.slice(option.length).trimStart();
+      const model = rest.split(/\s/, 1)[0];
+      const separator = model.indexOf("/");
+      if (model.startsWith("-") || separator < 1 || separator === model.length - 1) {
+        return { error: "Usage: /restart --model <provider/id> [goal]" };
+      }
+      draftModel = { provider: model.slice(0, separator), id: model.slice(separator + 1) };
+      goal = rest.slice(model.length).trimStart();
+      continue;
+    }
     if (option === "--workspace") {
       if (workspace) return { error: "Specify --workspace at most once." };
       workspace = true;
@@ -71,7 +87,7 @@ function parseRestartArgs(input: string): RestartArgs {
     }
     goal = goal.slice(option.length).trimStart();
   }
-  return { mode: "generated", goal, workspace, preset };
+  return { mode: "generated", goal, workspace, preset, draftModel };
 }
 
 const MAX_HANDOFF_CHARS = 8_000;
@@ -273,7 +289,7 @@ export default function (pi: ExtensionAPI) {
 
   /* ── /restart command ── */
   pi.registerCommand("restart", {
-    description: "Generate a reviewed handoff (--debug, --review, --plan, --workspace) or review a draft (--staged)",
+    description: "Generate a reviewed handoff (--debug, --review, --plan, --workspace, --model) or review a draft (--staged)",
     handler: async (args, ctx) => {
       if (ctx.mode !== "tui") {
         ctx.ui.notify("/restart requires interactive mode", "error");
@@ -351,7 +367,12 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      const model = ctx.model;
+      const requested = options.draftModel;
+      const model = requested ? ctx.modelRegistry.find(requested.provider, requested.id) : ctx.model;
+      if (requested && (!model || model.provider !== requested.provider || model.id !== requested.id)) {
+        ctx.ui.notify("Unknown draft model. Use an exact provider/id from your configured Pi models.", "error");
+        return;
+      }
       if (!model) {
         ctx.ui.notify("No model selected", "error");
         return;
@@ -374,10 +395,10 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       const scope = history.truncated ? "Only the most recent text that fits the request budget" : "The retained conversation text";
-      const providerName = model.provider ?? "the selected provider";
+      const draftTarget = `${model.provider}/${model.id}`;
       const sendHistory = await ctx.ui.confirm(
         "Send conversation history for handoff?",
-        `${scope} (excluding assistant reasoning) will be sent to ${providerName} to generate a handoff prompt. It may contain sensitive information. Continue?`,
+        `${scope} (excluding assistant reasoning) will be sent to ${draftTarget} to generate a handoff prompt. It may contain sensitive information. Continue?`,
       );
       if (!checkCurrentBranch()) return;
       if (!sendHistory) {

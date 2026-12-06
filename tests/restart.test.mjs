@@ -22,7 +22,7 @@ async function fixture() {
   let editorText = "";
   const ctx = {
     mode: "tui",
-    model: { provider: "fixture", contextWindow: 4096, maxTokens: 512 },
+    model: { provider: "fixture", id: "current", contextWindow: 4096, maxTokens: 512 },
     sessionManager: SessionManager.inMemory(),
     modelRegistry: { async complete(...args) { requests.push(args); return reply(); } },
     isIdle: () => true,
@@ -126,6 +126,47 @@ test("conflicting leading flags fail before consent and -- escapes literal goals
   const [, request] = f.requests.at(-1);
   assert.match(request.messages[0].content[0].text, /<goal>\n--debug is a literal goal\n<\/goal>/);
   assert.doesNotMatch(request.systemPrompt, /Handoff emphasis/);
+});
+
+test("explicit draft model uses exact identity and its own budget after consent", async () => {
+  const f = await fixture();
+  const selected = { provider: "draft", id: "org/fast", contextWindow: 3072, maxTokens: 192 };
+  const active = f.ctx.model;
+  f.ctx.modelRegistry.find = (provider, id) => {
+    assert.deepEqual([provider, id], ["draft", "org/fast"]);
+    return selected;
+  };
+  f.user("A".repeat(8000));
+  f.user("Recent evidence");
+  f.ctx.ui.confirm = async (_title, body) => {
+    assert.match(body, /sent to draft\/org\/fast/);
+    return false;
+  };
+  await f.restart("--review --model draft/org/fast Next phase");
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.sent, []);
+  f.ctx.ui.confirm = async () => true;
+  await f.restart("--review --model draft/org/fast Next phase");
+  const [model, request, options] = f.requests[0];
+  assert.equal(model, selected);
+  assert.equal(options.maxTokens, 192);
+  const text = request.messages[0].content[0].text;
+  assert.ok(Buffer.byteLength(text) + Buffer.byteLength(request.systemPrompt) + options.maxTokens <= 3072 - 256);
+  assert.match(text, /<goal>\nNext phase\n<\/goal>/);
+  assert.equal(f.ctx.model, active);
+  assert.equal(f.sent[0].text, "Generated draft reviewed");
+});
+
+test("malformed or unknown draft models never fall back to the active model", async () => {
+  const f = await fixture();
+  f.user();
+  f.ctx.modelRegistry.find = () => undefined;
+  for (const args of ["--model", "--model draft/", "--model draft/fast --model draft/other", "--model draft/missing"]) {
+    await f.restart(args);
+    assert.equal(f.notifications.at(-1)[1], "error");
+  }
+  assert.deepEqual(f.confirmations, []);
+  assert.deepEqual(f.requests, []);
 });
 
 test("Git snapshot is bounded, reviewable, and absent from the draft request", async (t) => {
