@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -123,8 +123,36 @@ test("parent lookup refuses unproven ancestry and oversized input", async (t) =>
   await f.run("MARK");
   assert.match(f.notices.at(-1), /same directory/);
   await f.setChild(f.parent, { sessionId: "parent", leaf: "left" });
-  await truncate(f.parent, 32 * 1024 * 1024 + 1);
+  await truncate(f.parent, 512 * 1024 * 1024 + 1);
   await f.run("MARK");
-  assert.match(f.notices.at(-1), /at most 32 MiB/);
+  assert.match(f.notices.at(-1), /at most 512 MiB/);
   assert.deepEqual(f.previews, []);
+});
+
+test("parent lookup searches sessions larger than the old 32 MiB ceiling", async (t) => {
+  const f = await fixture(t);
+  const timestamp = new Date().toISOString();
+  const filler = "F".repeat(900 * 1024);
+  const entries = [f.parentEntries[0]];
+  let parentId = null;
+  for (let i = 0; i < 40; i++) {
+    const id = `big${i}`;
+    entries.push({
+      type: "message", id, parentId, timestamp,
+      message: { role: "user", content: [{ type: "text", text: `filler ${i} ${filler}` }], timestamp: Date.now() },
+    });
+    parentId = id;
+  }
+  entries.push({
+    type: "message", id: "needle", parentId, timestamp,
+    message: { role: "user", content: [{ type: "text", text: "BIG-SESSION-MARK here" }], timestamp: Date.now() },
+  });
+  await f.write(f.parent, entries);
+  await f.setChild(f.parent, { sessionId: "parent", leaf: "needle" });
+  assert.ok((await stat(f.parent)).size > 32 * 1024 * 1024);
+  const result = await f.lookup("big-session-mark");
+  assert.match(result.content[0].text, /user\nBIG-SESSION-MARK here/);
+  assert.equal(result.content[0].text.match(/BIG-SESSION-MARK/g).length, 1);
+  await f.run("big-session-mark");
+  assert.match(f.previews.at(-1), /BIG-SESSION-MARK here/);
 });

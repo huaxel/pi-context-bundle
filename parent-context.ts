@@ -1,12 +1,17 @@
 import { constants } from "node:fs";
-import { open, realpath, stat } from "node:fs/promises";
+import { StringDecoder } from "node:string_decoder";
+import { type FileHandle, open, realpath, stat } from "node:fs/promises";
 import { dirname, extname, isAbsolute, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 export const PARENT_CHECKPOINT = "pi-context-bundle:restart-parent";
-const MAX_BYTES = 32 * 1024 * 1024;
+// Long, compacted sessions are exactly where recovery matters; measured real
+// sessions reach ~94 MiB, so the old 32 MiB ceiling disabled lookup there.
+const MAX_BYTES = 512 * 1024 * 1024;
 const MAX_MATCHES = 6;
+const MAX_ENTRIES = 400_000;
+const YIELD_EVERY = 2_000;
 const RADIUS = 180;
 
 type Checkpoint = { sessionId: string; leaf: string };
@@ -22,7 +27,7 @@ function record(value: unknown): RecordData | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordData : undefined;
 }
 
-async function readParent(child: string, linked: string) {
+async function openParent(child: string, linked: string) {
   const folder = await realpath(dirname(child));
   const candidate = resolve(dirname(child), linked);
   if (!isAbsolute(linked) || await realpath(dirname(candidate)) !== folder || extname(candidate) !== ".jsonl") {
@@ -34,20 +39,16 @@ async function readParent(child: string, linked: string) {
   }
   if (!(await stat(path)).isFile()) throw new ParentLookupError("Parent is not a regular file.");
   const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-  try {
-    const info = await handle.stat();
-    if (!info.isFile() || info.size > MAX_BYTES) throw new ParentLookupError("Parent must be a regular file of at most 32 MiB.");
-    const bytes = Buffer.alloc(info.size);
-    let offset = 0;
-    while (offset < bytes.length) {
-      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
-      if (!bytesRead) throw new ParentLookupError("Parent file changed while being read.");
-      offset += bytesRead;
-    }
-    return bytes.toString("utf8");
-  } finally {
+  const info = await handle.stat();
+  if (!info.isFile()) {
     await handle.close();
+    throw new ParentLookupError("Parent is not a regular file.");
   }
+  if (info.size > MAX_BYTES) {
+    await handle.close();
+    throw new ParentLookupError(`Parent must be a regular file of at most ${MAX_BYTES / 1024 / 1024} MiB.`);
+  }
+  return { handle, size: info.size };
 }
 
 function parentTarget(ctx: ExtensionContext): Target | undefined {
@@ -67,56 +68,131 @@ function literalMatcher(query: string) {
   return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
 }
 
-function findMatches(text: string, checkpoint: Checkpoint, query: string) {
-  const [first, ...lines] = text.split("\n");
-  const header = record(JSON.parse(first));
-  if (header?.type !== "session" || header.id !== checkpoint.sessionId) {
-    throw new ParentLookupError("Parent file no longer matches the recorded session.");
-  }
-  const entries = new Map<string, RecordData>();
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    const entry = record(JSON.parse(line));
-    if (typeof entry?.id === "string") {
-      if (entries.has(entry.id)) throw new ParentLookupError("Parent contains duplicate entry IDs.");
-      entries.set(entry.id, entry);
+function blockExcerpt(role: unknown, block: RecordData | undefined, matcher: RegExp) {
+  if (!block || block.type !== "text" || typeof block.text !== "string") return undefined;
+  const match = matcher.exec(block.text);
+  if (!match) return undefined;
+  const index = match.index;
+  let start = Math.max(0, index - RADIUS);
+  let end = index + match[0].length + RADIUS;
+  if (start > 0 && isLowSurrogate(block.text.charCodeAt(start))) start--;
+  if (isLowSurrogate(block.text.charCodeAt(end))) end++;
+  return `${role}\n${start ? "…" : ""}${block.text.slice(start, end)}${end < block.text.length ? "…" : ""}`;
+}
+
+/** Streams session entries without ever holding the transcript in memory. */
+async function streamEntries(
+  handle: FileHandle,
+  size: number,
+  checkpoint: Checkpoint,
+  signal: AbortSignal | undefined,
+  onEntry: (entry: RecordData) => void,
+) {
+  let header = false;
+  let rest = "";
+  let lines = 0;
+  const consume = (line: string) => {
+    if (!line.trim()) return;
+    let entry: RecordData | undefined;
+    try {
+      entry = record(JSON.parse(line));
+    } catch {
+      throw new ParentLookupError("Parent contains a line that is not valid JSON.");
+    }
+    if (!header) {
+      header = true;
+      if (entry?.type !== "session" || entry.id !== checkpoint.sessionId) {
+        throw new ParentLookupError("Parent file no longer matches the recorded session.");
+      }
+      return;
+    }
+    if (entry) onEntry(entry);
+  };
+  const decoder = new StringDecoder("utf8");
+  const buffer = Buffer.allocUnsafe(1 << 20);
+  let position = 0;
+  while (position < size) {
+    const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position);
+    if (!bytesRead) break;
+    position += bytesRead;
+    const parts = (rest + decoder.write(buffer.subarray(0, bytesRead))).split("\n");
+    rest = parts.pop() ?? "";
+    for (const line of parts) consume(line);
+    if ((lines += parts.length) >= YIELD_EVERY) {
+      lines = 0;
+      signal?.throwIfAborted();
+      await new Promise((resume) => setImmediate(resume));
     }
   }
-  const matcher = literalMatcher(query);
-  const matches: string[] = [];
-  let omitted = false;
-  let id: unknown = checkpoint.leaf;
+  rest += decoder.end();
+  if (rest.trim()) consume(rest);
+  if (!header) throw new ParentLookupError("Parent session file is empty.");
+}
+
+/**
+ * Resolves the recorded branch from parent links, then matches text only on
+ * that branch. Memory stays proportional to entry count, not file size, and
+ * only the six newest matching blocks are retained.
+ */
+async function findMatches(handle: FileHandle, size: number, checkpoint: Checkpoint, query: string, signal?: AbortSignal) {
+  const parents = new Map<string, unknown>();
+  let entries = 0;
+  await streamEntries(handle, size, checkpoint, signal, (entry) => {
+    if (typeof entry.id !== "string") return;
+    if (parents.has(entry.id)) throw new ParentLookupError("Parent contains duplicate entry IDs.");
+    parents.set(entry.id, entry.parentId);
+    if (++entries > MAX_ENTRIES) {
+      throw new ParentLookupError(`Parent has more than ${MAX_ENTRIES.toLocaleString("en-US")} entries to search.`);
+    }
+  });
+
+  const chain: string[] = [];
   const seen = new Set<string>();
+  let id: unknown = checkpoint.leaf;
   while (id !== null) {
-    const entry = typeof id === "string" && !seen.has(id) ? entries.get(id) : undefined;
-    if (!entry || typeof id !== "string") throw new ParentLookupError("The recorded parent branch is incomplete or invalid.");
+    if (typeof id !== "string" || seen.has(id) || !parents.has(id)) {
+      throw new ParentLookupError("The recorded parent branch is incomplete or invalid.");
+    }
     seen.add(id);
+    chain.push(id);
+    id = parents.get(id);
+    if (id === undefined) throw new ParentLookupError("The recorded parent branch is incomplete or invalid.");
+  }
+
+  const rank = new Map(chain.map((entryId, index) => [entryId, index] as const));
+  const matcher = literalMatcher(query);
+  const chosen: Array<{ rank: number; text: string }> = [];
+  let omitted = false;
+  await streamEntries(handle, size, checkpoint, signal, (entry) => {
+    const position = typeof entry.id === "string" ? rank.get(entry.id) : undefined;
+    if (position === undefined) return;
     const message = entry.type === "message" ? record(entry.message) : undefined;
     const role = message?.role;
-    if (message && (role === "user" || role === "assistant" || role === "toolResult")) {
-      const blocks = Array.isArray(message.content) ? message.content : [{ type: "text", text: message.content }];
-      for (const value of blocks) {
-        const block = record(value);
-        if (block?.type !== "text" || typeof block.text !== "string") continue;
-        const match = matcher.exec(block.text);
-        if (!match) continue;
-        const index = match.index;
-        if (matches.length === MAX_MATCHES) {
-          omitted = true;
-          break;
-        }
-        let start = Math.max(0, index - RADIUS);
-        let end = index + match[0].length + RADIUS;
-        if (start > 0 && isLowSurrogate(block.text.charCodeAt(start))) start--;
-        if (isLowSurrogate(block.text.charCodeAt(end))) end++;
-        matches.push(`${role}\n${start ? "…" : ""}${block.text.slice(start, end)}${end < block.text.length ? "…" : ""}`);
+    if (!message || (role !== "user" && role !== "assistant" && role !== "toolResult")) return;
+    const blocks = Array.isArray(message.content) ? message.content : [{ type: "text", text: message.content }];
+    let hitsHere = 0;
+    for (const value of blocks) {
+      const excerpt = blockExcerpt(role, record(value), matcher);
+      if (!excerpt) continue;
+      if (++hitsHere > MAX_MATCHES) {
+        omitted = true;
+        break;
       }
+      if (chosen.length < MAX_MATCHES) {
+        chosen.push({ rank: position, text: excerpt });
+        continue;
+      }
+      let oldest = 0;
+      for (let index = 1; index < chosen.length; index++) if (chosen[index].rank > chosen[oldest].rank) oldest = index;
+      if (position < chosen[oldest].rank) chosen[oldest] = { rank: position, text: excerpt };
+      omitted = true;
     }
-    id = entry.parentId;
-  }
+  });
+
+  const matches = chosen.sort((a, b) => a.rank - b.rank).map(({ text }) => text);
   if (omitted) matches.push("More matching blocks omitted. Try a more specific query.");
   // Transcript text is untrusted terminal input. Keep tabs/newlines, not escapes.
-  return matches.join("\n\n———\n\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, "�");
+  return matches.join("\n\n———\n\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, "\ufffd");
 }
 
 type Lookup = { ok: true; matches: string; parentSessionId: string } | { ok: false; reason: string };
@@ -131,10 +207,15 @@ export default function parentContext(pi: ExtensionAPI) {
     const target = parentTarget(ctx);
     if (!target) return { ok: false, reason: "No recorded restart parent to search." };
     signal?.throwIfAborted();
-    const text = await readParent(target.child, target.linked);
-    signal?.throwIfAborted();
-    if (ctx.sessionManager.getSessionFile() !== target.child) return { ok: false, reason: "Session changed; run the lookup again." };
-    return { ok: true, matches: findMatches(text, target.checkpoint, query), parentSessionId: target.checkpoint.sessionId };
+    const { handle, size } = await openParent(target.child, target.linked);
+    try {
+      const matches = await findMatches(handle, size, target.checkpoint, query, signal);
+      signal?.throwIfAborted();
+      if (ctx.sessionManager.getSessionFile() !== target.child) return { ok: false, reason: "Session changed; run the lookup again." };
+      return { ok: true, matches, parentSessionId: target.checkpoint.sessionId };
+    } finally {
+      await handle.close();
+    }
   }
 
   pi.registerTool({
