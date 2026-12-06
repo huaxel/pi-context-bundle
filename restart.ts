@@ -112,6 +112,12 @@ async function workspaceSnapshot(cwd: string) {
 }
 const MAX_GENERATION_TOKENS = 2_048;
 const REQUEST_OVERHEAD_TOKENS = 256;
+// Bytes per token for the history budget. English text and code run about four
+// bytes per token and CJK about three, so three keeps a safety margin without
+// discarding history that fits (one byte per token threw away ~75% of the
+// window). Base64-heavy tool output can tokenize denser than three bytes; that
+// overshoots into a reported provider error rather than silent truncation.
+const BYTES_PER_TOKEN = 3;
 const HISTORY_OMITTED = "[Earlier retained history omitted to fit the context window.]\n\n";
 const CONTEXT_STATUS_ID = "restart-context";
 const NATIVE_COMPACTION_KIND = "openai-codex-native-compaction";
@@ -386,9 +392,9 @@ export default function (pi: ExtensionAPI) {
       const systemPrompt = options.preset ? `${SYSTEM_PROMPT}\n\nHandoff emphasis: ${PRESETS[options.preset]} Include only details supported by the source; say when a key detail is missing.` : SYSTEM_PROMPT;
       const requestText = (history: string) => `<conversation-history>\n${history}\n</conversation-history>\n\n<goal>\n${goal}\n</goal>`;
       const maxTokens = Math.min(MAX_GENERATION_TOKENS, model.maxTokens, Math.floor(model.contextWindow / 4));
-      // Use one token per UTF-8 byte as a conservative cross-provider estimate,
-      // with room for output and request framing.
-      const budget = model.contextWindow - maxTokens - REQUEST_OVERHEAD_TOKENS
+      // Budget in bytes, converted from the tokens the window leaves once output
+      // and request framing are reserved.
+      const budget = (model.contextWindow - maxTokens - REQUEST_OVERHEAD_TOKENS) * BYTES_PER_TOKEN
         - Buffer.byteLength(systemPrompt) - Buffer.byteLength(requestText(""));
       if (!Number.isSafeInteger(budget) || budget <= Buffer.byteLength(HISTORY_OMITTED) || !(maxTokens > 0)) {
         ctx.ui.notify("The selected model's context window is too small for this handoff. Try a shorter goal or /restart --staged.", "error");

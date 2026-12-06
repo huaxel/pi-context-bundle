@@ -12,6 +12,7 @@ const { loadExtensions } = await import(new URL("./core/extensions/loader.js", h
 const { initTheme, theme } = await import(new URL("./modes/interactive/theme/theme.js", host));
 initTheme();
 const path = fileURLToPath(new URL("../restart.ts", import.meta.url));
+const tokensOf = (text) => Math.ceil(Buffer.byteLength(text) / 3);
 const reply = (stopReason = "stop") => ({ stopReason, content: [{ type: "text", text: "Generated draft" }] });
 
 async function fixture(options = {}) {
@@ -92,7 +93,7 @@ test("generated handoff budgets history, omits reasoning, and sends only the rev
   assert.doesNotMatch(text, /old marker|private marker/);
   assert.equal(options.cacheRetention, "none");
   assert.equal(options.maxTokens, 512);
-  assert.ok(Buffer.byteLength(text) + Buffer.byteLength(request.systemPrompt) + options.maxTokens <= 4096 - 256);
+  assert.ok(tokensOf(text) + tokensOf(request.systemPrompt) + options.maxTokens <= 4096 - 256, "request fits the window");
   assert.deepEqual(f.reviews, ["Generated draft"]);
   assert.deepEqual(f.sent, [{ text: "Generated draft reviewed", options: { expandPromptTemplates: false } }]);
 });
@@ -107,7 +108,7 @@ test("handoff presets guide only generation and fit within the request budget", 
     const text = request.messages[0].content[0].text;
     assert.match(request.systemPrompt, emphasis);
     assert.match(text, /Recent evidence[\s\S]*<goal>\nFinish the next phase\n<\/goal>/);
-    assert.ok(Buffer.byteLength(text) + Buffer.byteLength(request.systemPrompt) + options.maxTokens <= 4096 - 256);
+    assert.ok(tokensOf(text) + tokensOf(request.systemPrompt) + options.maxTokens <= 4096 - 256, "request fits the window");
   }
   assert.equal(f.confirmations.length, 3);
   assert.deepEqual(f.reviews, ["Generated draft", "Generated draft", "Generated draft"]);
@@ -151,7 +152,7 @@ test("explicit draft model uses exact identity and its own budget after consent"
   assert.equal(model, selected);
   assert.equal(options.maxTokens, 192);
   const text = request.messages[0].content[0].text;
-  assert.ok(Buffer.byteLength(text) + Buffer.byteLength(request.systemPrompt) + options.maxTokens <= 3072 - 256);
+  assert.ok(tokensOf(text) + tokensOf(request.systemPrompt) + options.maxTokens <= 3072 - 256, "request fits the window");
   assert.match(text, /<goal>\nNext phase\n<\/goal>/);
   assert.equal(f.ctx.model, active);
   assert.equal(f.sent[0].text, "Generated draft reviewed");
@@ -209,6 +210,28 @@ test("workspace mode gracefully falls back without project trust or Git status",
   await f.restart("--workspace");
   assert.match(f.notifications.at(-1)[0], /Git status unavailable/);
   assert.deepEqual(f.reviews, ["Generated draft", "Generated draft"]);
+});
+
+test("handoff budget fits history the window can hold", async () => {
+  const f = await fixture();
+  f.user(`EARLIEST-MARK ${"a".repeat(3000)}`);
+  f.user(`LATEST-MARK ${"b".repeat(3000)}`);
+  await f.restart();
+  const text = f.requests[0][1].messages[0].content[0].text;
+  assert.match(text, /EARLIEST-MARK/);
+  assert.match(text, /LATEST-MARK/);
+  assert.doesNotMatch(f.confirmations[0][1], /Only the most recent text/);
+});
+
+test("handoff budget still truncates oversized history and discloses it", async () => {
+  const f = await fixture();
+  f.user(`DROP-ME ${"a".repeat(20_000)}`);
+  f.user(`${"b".repeat(20_000)} END-MARK`);
+  await f.restart();
+  const text = f.requests[0][1].messages[0].content[0].text;
+  assert.doesNotMatch(text, /DROP-ME/);
+  assert.match(text, /END-MARK/);
+  assert.match(f.confirmations[0][1], /Only the most recent text/);
 });
 
 test("a single oversized message is clipped on a UTF-8 boundary", async () => {
