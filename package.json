@@ -26,6 +26,7 @@
     "@earendil-works/pi-agent-core": ">=1.8.0",
     "@earendil-works/pi-ai": ">=1.8.0",
     "@earendil-works/pi-coding-agent": ">=1.8.0",
+    "@earendil-works/pi-tui": ">=1.8.0",
     "typebox": "^1.0.0"
   },
   "devDependencies": {
@@ -33,7 +34,8 @@
     "typescript": "^7.0.2"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --test",
+    "test:tui": "python3 scripts/check-tui.py",
     "typecheck": "tsc --noEmit --strict --allowImportingTsExtensions --moduleResolution bundler --module esnext --target esnext --skipLibCheck index.ts",
     "verify:pack": "node scripts/check-packed.mjs"
   },

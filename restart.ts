@@ -35,6 +35,9 @@ Format:
 No preamble. Only the prompt.`;
 
 const MAX_HANDOFF_CHARS = 8_000;
+const MAX_GENERATION_TOKENS = 2_048;
+const REQUEST_OVERHEAD_TOKENS = 256;
+const HISTORY_OMITTED = "[Earlier retained history omitted to fit the context window.]\n\n";
 const CONTEXT_STATUS_ID = "restart-context";
 const NATIVE_COMPACTION_KIND = "openai-codex-native-compaction";
 
@@ -74,7 +77,34 @@ function withoutPrivateReasoning(messages: AgentMessage[]): AgentMessage[] {
   });
 }
 
+function serializeRecentHistory(messages: AgentMessage[], byteBudget: number) {
+  const parts: string[] = [];
+  let remaining = byteBudget - Buffer.byteLength(HISTORY_OMITTED);
+  let truncated = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const part = serializeConversation(convertToLlm(withoutPrivateReasoning([messages[i]])));
+    if (!part) continue;
+    const size = Buffer.byteLength(part) + (parts.length ? 2 : 0);
+    if (size > remaining) {
+      truncated = true;
+      if (!parts.length) {
+        // Keep the end of an oversized last message without splitting UTF-8.
+        const bytes = Buffer.from(part);
+        let start = bytes.length - remaining;
+        while ((bytes[start] & 0xc0) === 0x80) start++;
+        const tail = bytes.toString("utf8", start);
+        if (tail) parts.push(tail);
+      }
+      break;
+    }
+    parts.push(part);
+    remaining -= size;
+  }
+  return { text: parts.reverse().join("\n\n"), truncated };
+}
+
 export default function (pi: ExtensionAPI) {
+  let contextRevision = 0;
   let staged: { sessionId: string; handoff: string } | undefined;
   let compactionFailed = false;
 
@@ -86,6 +116,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function reset(ctx: ExtensionContext) {
+    contextRevision++;
     staged = undefined;
     compactionFailed = false;
     updateStatus(ctx);
@@ -134,38 +165,65 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify("/restart requires interactive mode", "error");
         return;
       }
+      const input = args.trim();
+      if (/^--staged\s/.test(input)) {
+        ctx.ui.notify("Usage: /restart --staged (no extra arguments)", "error");
+        return;
+      }
       // Extension commands execute immediately, even during streaming. Do NOT
       // abort here: killing the in-flight turn loses its (uncommitted) content
       // from the handoff. Wait for the current run to settle instead.
-      const sessionId = ctx.sessionManager.getSessionId();
+      const revision = contextRevision;
+      const sessionManager = ctx.sessionManager;
+      const sessionId = sessionManager.getSessionId();
+      // Pi emits session_shutdown before invalidating command context getters.
+      const isCurrentSession = () => revision === contextRevision && sessionManager.getSessionId() === sessionId;
       if (!ctx.isIdle()) await ctx.waitForIdle();
-      if (ctx.sessionManager.getSessionId() !== sessionId) return;
+      if (!isCurrentSession()) return;
 
-      const currentFile = ctx.sessionManager.getSessionFile();
-      async function startSession(prompt: string) {
+      const currentFile = sessionManager.getSessionFile();
+      const leaf = sessionManager.getLeafId();
+      const isCurrentBranch = () => isCurrentSession() && sessionManager.getLeafId() === leaf;
+      const checkCurrentBranch = () => {
+        if (isCurrentBranch()) return true;
+        if (isCurrentSession()) ctx.ui.notify("Conversation changed; run /restart again for the current context.", "info");
+        return false;
+      };
+      async function reviewAndStart(handoff: string, isCurrent: () => boolean) {
+        const text = await ctx.ui.editor("Review handoff — submitting sends it to the model in a new session", handoff);
+        if (text === undefined || !isCurrent()) return;
+        const ui = ctx.ui;
+        const prompt = text.trim();
+        if (!prompt) {
+          ui.notify("Handoff is empty; no new session started.", "info");
+          return;
+        }
         try {
           const result = await ctx.newSession({
             parentSession: currentFile,
             withSession: (rc) => rc.sendUserMessage(prompt, { expandPromptTemplates: false }),
           });
-          if (result.cancelled) ctx.ui.notify("New session cancelled", "info");
+          if (result.cancelled) ui.notify("New session cancelled", "info");
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : String(err);
-          ctx.ui.notify(`Failed to start new session: ${message}`, "error");
+          ui.notify(`Failed to start new session: ${message}`, "error");
         }
       }
 
-      if (args.trim() === "--staged") {
+      if (input === "--staged") {
         const draft = staged;
         if (!draft || draft.sessionId !== sessionId) {
           ctx.ui.notify("No handoff staged. Use /restart [goal] to generate one.", "info");
           return;
         }
-        const text = await ctx.ui.editor("Review handoff — submitting sends it to the model in a new session", draft.handoff);
-        if (staged !== draft || ctx.sessionManager.getSessionId() !== sessionId) return;
-        const prompt = text?.trim();
-        if (!prompt) return;
-        await startSession(prompt);
+        await reviewAndStart(draft.handoff, () => staged === draft && checkCurrentBranch());
+        return;
+      }
+
+      const branch = sessionManager.getBranch();
+      const { messages } = buildSessionContext(branch, leaf);
+      if (!messages.length) {
+        ctx.ui.notify("No conversation to transfer", "error");
         return;
       }
 
@@ -174,22 +232,40 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify("No model selected", "error");
         return;
       }
+      const goal = input || "Continue from where we left off.";
+      const requestText = (history: string) => `<conversation-history>\n${history}\n</conversation-history>\n\n<goal>\n${goal}\n</goal>`;
+      const maxTokens = Math.min(MAX_GENERATION_TOKENS, model.maxTokens, Math.floor(model.contextWindow / 4));
+      // Use one token per UTF-8 byte as a conservative cross-provider estimate,
+      // with room for output and request framing.
+      const budget = model.contextWindow - maxTokens - REQUEST_OVERHEAD_TOKENS
+        - Buffer.byteLength(SYSTEM_PROMPT) - Buffer.byteLength(requestText(""));
+      if (!Number.isSafeInteger(budget) || budget <= Buffer.byteLength(HISTORY_OMITTED) || !(maxTokens > 0)) {
+        ctx.ui.notify("The selected model's context window is too small for this handoff. Try a shorter goal or /restart --staged.", "error");
+        return;
+      }
+      const history = serializeRecentHistory(messages, budget);
+      if (!history.text) {
+        ctx.ui.notify("No conversation text to transfer", "error");
+        return;
+      }
+      const scope = history.truncated ? "Only the most recent text that fits the request budget" : "The retained conversation text";
       const providerName = model.provider ?? "the selected provider";
       const sendHistory = await ctx.ui.confirm(
         "Send conversation history for handoff?",
-        `The retained conversation (excluding assistant reasoning) will be sent to ${providerName} to generate a handoff prompt. It may contain sensitive information. Continue?`,
+        `${scope} (excluding assistant reasoning) will be sent to ${providerName} to generate a handoff prompt. It may contain sensitive information. Continue?`,
       );
+      if (!checkCurrentBranch()) return;
       if (!sendHistory) {
         ctx.ui.notify("Restart cancelled; conversation history was not sent.", "info");
         return;
       }
 
-      const branch = ctx.sessionManager.getBranch();
       if (hasNativeCodexCheckpoint(branch)) {
         const proceed = await ctx.ui.confirm(
           "Native Codex context is already compacted",
           "A textual restart can only include the retained tail and may lose older context. Restart anyway?",
         );
+        if (!checkCurrentBranch()) return;
         if (!proceed) {
           ctx.ui.notify("Restart cancelled; native Codex context remains available here.", "info");
           return;
@@ -197,17 +273,8 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify("Proceeding with a lossy textual handoff from retained context.", "warning");
       }
 
-      const context = buildSessionContext(branch, ctx.sessionManager.getLeafId());
-      const msgs: AgentMessage[] = context.messages;
-      if (!msgs.length) {
-        ctx.ui.notify("No conversation to transfer", "error");
-        return;
-      }
-
-      const conversation = serializeConversation(convertToLlm(withoutPrivateReasoning(msgs)));
-      const goal = args.trim() || "Continue from where we left off.";
-
       let generationError: unknown;
+      let hitOutputLimit = false;
       const prompt = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
         const loader = new BorderedLoader(tui, theme, "Generating handoff prompt…");
         let finished = false;
@@ -222,19 +289,18 @@ export default function (pi: ExtensionAPI) {
           role: "user",
           content: [{
             type: "text",
-            text: `<conversation-history>\n${conversation}\n</conversation-history>\n\n<goal>\n${goal}\n</goal>`,
+            text: requestText((history.truncated ? HISTORY_OMITTED : "") + history.text),
           }],
           timestamp: Date.now(),
         };
         Promise.resolve()
-          .then(() =>
-            ctx.modelRegistry.complete(
+          .then(async () => {
+            if (loader.signal.aborted || !isCurrentBranch()) return finish(null);
+            const response = await ctx.modelRegistry.complete(
               model,
               { systemPrompt: SYSTEM_PROMPT, messages: [userMsg] },
-              { signal: loader.signal, cacheRetention: "none", maxTokens: 2048, sessionId: uuidv7() },
-            ),
-          )
-          .then((response) => {
+              { signal: loader.signal, cacheRetention: "none", maxTokens, sessionId: uuidv7() },
+            );
             // Surface the provider error message rather than silently discarding
             // the errored completion as an empty/partial handoff.
             if (response.stopReason === "error") {
@@ -246,6 +312,7 @@ export default function (pi: ExtensionAPI) {
               if (response.stopReason === "aborted") return finish(null);
               throw new Error(`Model returned no handoff text (stop reason: ${response.stopReason})`);
             }
+            hitOutputLimit = response.stopReason === "length";
             finish(text);
           })
           .catch((error: unknown) => {
@@ -255,6 +322,7 @@ export default function (pi: ExtensionAPI) {
         return loader;
       });
 
+      if (!checkCurrentBranch()) return;
       if (prompt === null) {
         if (generationError) {
           const message = generationError instanceof Error ? generationError.message : String(generationError);
@@ -265,7 +333,8 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      await startSession(prompt);
+      if (hitOutputLimit) ctx.ui.notify("Handoff reached the output limit; the draft may be incomplete.", "warning");
+      await reviewAndStart(prompt, checkCurrentBranch);
     },
   });
 

@@ -24,8 +24,11 @@ Projection is a separate experiment in `pi-context-projection`, not part of this
 package.
 
 At a phase boundary, the model can call `propose_restart`. Run `/restart --staged`
-to review and submit its draft. `/restart [goal]` asks for consent to generate a
-handoff from the retained conversation if there is no draft you want to use.
+to review and submit its draft before sending another message or changing
+branches or sessions. `/restart [goal]` asks for consent to generate a
+handoff from retained conversation text, then lets you edit or cancel the draft
+before sending it in a new session. If the full retained text exceeds the request
+budget, generation uses only the most recent text and discloses that before sending.
 
 Do not enable the bundle alongside standalone Transparent Compact, VCC, or
 `restart.ts`. During cutover, replace those registrations in one change; the
@@ -49,9 +52,17 @@ npm run verify:pack
 
 The tests use Pi's real loader and an in-memory session. They verify single
 compactor ownership, exact archived text recovery in both modes, and a reviewed
-handoff with the old session as its parent. No provider credentials are needed.
+handoff with the old session as its parent. Restart tests also cover consent,
+request sizing, cancellation, and session changes using a stubbed provider. No
+provider credentials are needed.
 
 `verify:pack` installs a tarball in a disposable directory with lifecycle scripts
 and network access disabled. It checks that Transparent Compact and its skill
 ship in the artifact, while Pi host libraries and local settings do not. It does
 not publish anything.
+
+On Linux, `npm run test:tui` drives both restart paths in a real Pi terminal via
+Python 3's standard library. The test uses an isolated profile, temporary
+sessions, and a loopback stub provider; it never uses real credentials or
+conversation history. CI runs the unit, type, and package checks on Linux and
+Windows, and the TUI smoke tests on Linux.
