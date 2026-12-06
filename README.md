@@ -63,7 +63,8 @@ earlier detail: it returns verbatim excerpts with a source note, never a
 summary, and each call appears in the transcript as a tool call. Neither path
 follows more than the one recorded parent. Lookup only works in the original
 restart child (not a fork), for restarts made with this version whose parent
-file is still in the same session directory (at most 32 MiB).
+file is still in the same session directory (at most 512 MiB and 400,000 entries;
+the scan keeps memory proportional to entry count, not transcript size).
 
 Run `/context` for a local view of the active model's context usage estimate,
 rough retained-message counts by category, compaction checkpoints on the active
