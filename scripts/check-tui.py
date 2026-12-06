@@ -178,7 +178,7 @@ class RestartSmokeTest(unittest.TestCase):
             self.assertEqual(len(requests), 1)
 
             def generate():
-                tui.send(b"/restart smoke goal\r")
+                tui.send(b"/restart --debug smoke goal\r")
                 tui.expect(CONSENT)
                 tui.send(b"\r")
                 tui.expect(REVIEW)
@@ -193,7 +193,17 @@ class RestartSmokeTest(unittest.TestCase):
             tui.expect("Stub child turn complete.")
             self.assertEqual([history_request(req) for req in requests], [False, True, True, False])
             self.assertIn("Synthetic parent conversation.", str(requests[1]["messages"]))
+            self.assertIn("smallest known reproduction", str(requests[1]["messages"]))
+            self.assertIn("smoke goal", str(requests[1]["messages"]))
             self.assertNotIn("Synthetic parent conversation.", str(requests[-1]["messages"]))
+            self.assert_linked_child(sessions, "Generated draft. Approved.")
+            tui.send(b"/context-parent Synthetic parent conversation.\r")
+            tui.expect("Parent excerpts")
+            tui.expect("Synthetic parent conversation.")
+            tui.send(b"\r")  # Submitting the preview must only close it.
+            tui.send(b"/context-parent CASE-SENSITIVE-ABSENT\r")
+            tui.expect("No matches on the recorded parent branch")
+            self.assertEqual(len(requests), 4)
             self.assert_linked_child(sessions, "Generated draft. Approved.")
 
     def test_staged_restart(self):
@@ -209,6 +219,11 @@ class RestartSmokeTest(unittest.TestCase):
                 tui.expect(REVIEW)
                 tui.expect("Staged draft.")
 
+            tui.send(b"/context\r")
+            tui.expect("Context inspector")
+            tui.expect("Retained conversation")
+            tui.expect("Handoff staged — /restart --staged")
+            tui.send(b"\r")  # The preview must not send a prompt or consume the draft.
             review()
             tui.send(b"\x1b")
             review()  # Cancelling must preserve the draft without submitting it.

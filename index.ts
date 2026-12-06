@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import restart from "./restart.ts";
+import parentContext from "./parent-context.ts";
 
 /** One compaction owner. Pi still owns the session log and provider requests. */
 export default async function contextBundle(pi: ExtensionAPI) {
@@ -15,4 +16,5 @@ export default async function contextBundle(pi: ExtensionAPI) {
   const skill = resolve(dirname(entry), "../skills/context-retrieval/SKILL.md");
   pi.on("resources_discover", () => ({ skillPaths: [skill] }));
   restart(pi);
+  parentContext(pi);
 }

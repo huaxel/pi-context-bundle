@@ -42,6 +42,7 @@
   "files": [
     "index.ts",
     "restart.ts",
+    "parent-context.ts",
     "README.md",
     "LICENSE"
   ],
