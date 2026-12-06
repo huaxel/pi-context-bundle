@@ -14,7 +14,7 @@ initTheme();
 const path = fileURLToPath(new URL("../restart.ts", import.meta.url));
 const reply = (stopReason = "stop") => ({ stopReason, content: [{ type: "text", text: "Generated draft" }] });
 
-async function fixture() {
+async function fixture(options = {}) {
   const { extensions: [extension], errors } = await loadExtensions([path], process.cwd());
   assert.deepEqual(errors, []);
   const confirmations = [], notifications = [], requests = [], sent = [], reviews = [];
@@ -24,7 +24,7 @@ async function fixture() {
     mode: "tui",
     model: { provider: "fixture", id: "current", contextWindow: 4096, maxTokens: 512 },
     sessionManager: SessionManager.inMemory(),
-    modelRegistry: { async complete(...args) { requests.push(args); return reply(); } },
+    modelRegistry: { async complete(...args) { requests.push(args); return options.reply ? options.reply() : reply(); } },
     isIdle: () => true,
     async newSession({ parentSession, withSession }) {
       assert.equal(parentSession, "/fixture/parent.jsonl");
@@ -33,8 +33,8 @@ async function fixture() {
     },
     ui: {
       notify: (...args) => notifications.push(args),
-      async confirm(...args) { confirmations.push(args); return true; },
-      async editor(_title, draft) { reviews.push(draft); return `${draft} reviewed`; },
+      async confirm(...args) { confirmations.push(args); return options.confirm ? options.confirm() : true; },
+      async editor(title, draft) { reviews.push(draft); return options.editor ? options.editor(title, draft) : `${draft} reviewed`; },
       async custom(factory) {
         let loader;
         try {
@@ -289,7 +289,8 @@ test("provider errors, aborts, and review cancellation cannot submit a handoff",
   f.ctx.modelRegistry.complete = async () => reply("length");
   f.ctx.ui.editor = async () => undefined;
   await f.restart();
-  assert.match(f.notifications.at(-1)[0], /output limit/);
+  assert.ok(f.notifications.some(([text]) => /output limit/.test(text)));
+  assert.match(f.notifications.at(-1)[0], /review cancelled/);
   f.ctx.ui.editor = async () => "  ";
   await f.restart();
   assert.match(f.notifications.at(-1)[0], /Handoff is empty/);
@@ -381,4 +382,55 @@ test("stage invalidation, compaction status and shortcut preserve local state", 
   await f.shortcut();
   assert.equal(f.ctx.ui.getEditorText(), "unsent draft");
   assert.deepEqual(f.reviews, []);
+});
+
+test("a new session starts only after accepted consent and a non-empty reviewed draft", async () => {
+  const cases = [];
+  for (const consent of [true, false]) for (const edit of ["approved", "cancelled", "empty"])
+    for (const move of ["none", "after-consent", "in-review"]) for (const provider of ["ok", "error"]) {
+      cases.push({ mode: "generated", consent, edit, move, provider });
+    }
+  for (const edit of ["approved", "cancelled", "empty"]) for (const move of ["none", "in-review"]) {
+    cases.push({ mode: "staged", consent: true, edit, move, provider: "ok" });
+  }
+  assert.equal(cases.length, 42, "every combination is exercised");
+  for (const c of cases) {
+    const label = JSON.stringify(c);
+    const respond = () => c.edit === "approved" ? "Reviewed handoff." : c.edit === "empty" ? "   " : undefined;
+    let f;
+    f = await fixture({
+      confirm: () => {
+        if (c.mode === "generated" && c.move === "after-consent") f.ctx.sessionManager.branch(f.first);
+        return c.consent;
+      },
+      reply: c.provider === "ok" ? reply : () => ({ ...reply("error"), errorMessage: "Provider failed" }),
+      editor: async () => {
+        if (c.move === "in-review") f.ctx.sessionManager.branch(f.first);
+        return respond();
+      },
+    });
+    f.first = f.user("First request");
+    f.user("Second request");
+    if (c.mode === "staged") await f.stage();
+    await f.restart(c.mode === "staged" ? "--staged" : "");
+    const shouldStart = c.edit === "approved" && c.move === "none"
+      && (c.mode === "staged" || (c.consent && c.provider === "ok"));
+    assert.equal(f.sent.length, shouldStart ? 1 : 0, `started? ${label}`);
+    if (shouldStart) {
+      assert.equal(f.sent[0].text, "Reviewed handoff.", label);
+      assert.deepEqual(f.sent[0].options, { expandPromptTemplates: false }, label);
+      assert.ok(f.reviews.length >= 1, label);
+    } else {
+      assert.equal(f.sent.length, 0, label);
+      assert.ok(f.notifications.length >= 1, `silent refusal: ${label}`);
+      const doc = f.notifications.map(([text]) => text).join(" | ");
+      const expected = c.move === "after-consent" ? /Conversation changed/
+        : c.mode === "generated" && !c.consent ? /not sent/
+        : c.mode === "generated" && c.provider === "error" ? /Provider failed/
+        : c.move === "in-review" ? /Conversation changed/
+        : c.edit === "empty" ? /Handoff is empty/
+        : /cancel/i;
+      assert.match(doc, expected, `${label} notice was: ${doc}`);
+    }
+  }
 });
