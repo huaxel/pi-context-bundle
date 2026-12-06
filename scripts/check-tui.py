@@ -23,6 +23,8 @@ MODEL = "handoff-smoke"
 DRAFT_MODEL = "handoff-draft"
 REVIEW = "Review handoff"
 CONSENT = "Send conversation history for handoff?"
+# The documented maximum handoff length, exercised through the real review editor.
+LONG_DRAFT = ("\n".join(f"line {i:03d} " + "x" * 30 for i in range(199)) + "\nLONG-DRAFT-END").rjust(8_000, "y")
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -48,6 +50,11 @@ class Stub(BaseHTTPRequestHandler):
             }
             self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
 
+        if self.server.long_draft and history_request(request):
+            frame({"role": "assistant", "content": LONG_DRAFT})
+            frame({}, "stop")
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         if self.server.stage and len(requests) == 1:
             frame({"role": "assistant", "tool_calls": [{
                 "index": 0, "id": "call_staged_fixture", "type": "function",
@@ -68,7 +75,7 @@ class Stub(BaseHTTPRequestHandler):
             elif any(m.get("role") == "tool" and "parent_lookup" in str(m) for m in request["messages"]):
                 text = "Stub child turn complete."
             elif any(draft in str(request["messages"][-1].get("content"))
-                     for draft in ("Generated draft. Approved.", "Staged draft. Approved.")):
+                     for draft in ("Generated draft. Approved.", "Staged draft. Approved.", "LONG-DRAFT-END")):
                 text = "Stub child turn complete."
             else:
                 text = "Stub parent turn complete."
@@ -114,10 +121,11 @@ class Terminal:
 
 
 @contextmanager
-def running_pi(stage, tool_lookup=False):
+def running_pi(stage, tool_lookup=False, long_draft=False):
     with ThreadingHTTPServer(("127.0.0.1", 0), Stub) as server, tempfile.TemporaryDirectory() as work:
         server.stage = stage
         server.tool_lookup = tool_lookup
+        server.long_draft = long_draft
         server.requests = []
         profile = pathlib.Path(work) / "profile"
         sessions = pathlib.Path(work) / "sessions"
@@ -223,6 +231,19 @@ class RestartSmokeTest(unittest.TestCase):
             tui.expect("No matches on the recorded parent branch")
             self.assertEqual(len(requests), 5)
             self.assert_linked_child(sessions, "Generated draft. Approved.")
+
+    def test_maximum_length_handoff_round_trips_through_review(self):
+        self.assertEqual(len(LONG_DRAFT), 8_000)
+        with running_pi(stage=False, long_draft=True) as (tui, sessions, requests):
+            tui.send(b"Synthetic parent conversation.\r")
+            tui.expect("Stub parent turn complete.")
+            tui.send(b"/restart long draft goal\r")
+            tui.expect(CONSENT)
+            tui.send(b"\r")
+            tui.expect(REVIEW)
+            tui.send(b"\r")  # Submit the draft unchanged: no truncation, no edits.
+            tui.expect("Stub child turn complete.")
+            self.assert_linked_child(sessions, LONG_DRAFT)
 
     def test_staged_restart(self):
         with running_pi(stage=True) as (tui, sessions, requests):
