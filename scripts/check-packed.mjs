@@ -1,0 +1,37 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const pkg = fileURLToPath(new URL("../", import.meta.url));
+const host = import.meta.resolve("@earendil-works/pi-coding-agent");
+const { loadExtensions } = await import(new URL("./core/extensions/loader.js", host));
+const scratch = mkdtempSync(join(tmpdir(), "pi-context-pack-"));
+const npm = (args, cwd) => execFileSync("npm", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+try {
+  const [artifact] = JSON.parse(npm(["pack", "--json", "--ignore-scripts", "--pack-destination", scratch], pkg));
+  const files = artifact.files.map(({ path }) => path);
+  assert.ok(files.includes("node_modules/@foliox/transparent-compact-pi/extensions/index.ts"));
+  assert.ok(files.includes("node_modules/@foliox/transparent-compact-pi/skills/context-retrieval/SKILL.md"));
+  assert.ok(!files.some((path) => path.startsWith("node_modules/@earendil-works/") || path.startsWith("node_modules/typebox/")));
+  assert.ok(!files.some((path) => path.startsWith(".pi/")), "local pilot settings do not ship");
+  writeFileSync(join(scratch, "package.json"), '{"name":"pi-context-pack-test","private":true}\n');
+  npm(["install", "--ignore-scripts", "--legacy-peer-deps", "--offline", "--no-audit", "--no-fund", join(scratch, artifact.filename)], scratch);
+
+  const entry = join(scratch, "node_modules/@juanbenjumea/pi-context-bundle/index.ts");
+  const { extensions, errors } = await loadExtensions([entry], scratch);
+  assert.deepEqual(errors, []);
+  assert.equal(extensions.length, 1);
+  const [bundle] = extensions;
+  assert.equal(bundle.handlers.get("session_before_compact")?.length, 1);
+  assert.ok(bundle.tools.has("context_lookup") && bundle.tools.has("propose_restart"));
+  assert.ok(bundle.commands.has("restart"));
+  const [discover] = bundle.handlers.get("resources_discover");
+  const resources = await discover({ type: "resources_discover", reason: "startup" });
+  assert.match(readFileSync(resources.skillPaths[0], "utf8"), /name: context-retrieval/);
+  console.log("Packed bundle installs offline, loads one compaction handler, and resolves its recovery skill");
+} finally {
+  rmSync(scratch, { recursive: true, force: true });
+}

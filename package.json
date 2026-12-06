@@ -1,0 +1,49 @@
+{
+  "name": "@juanbenjumea/pi-context-bundle",
+  "version": "0.1.0",
+  "description": "One Pi extension for verbatim checkpoints, recovery, and user-reviewed session handoffs",
+  "type": "module",
+  "license": "MIT",
+  "author": "Juan Benjumea",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "context",
+    "compaction"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "dependencies": {
+    "@foliox/transparent-compact-pi": "0.13.5"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": ">=1.8.0",
+    "@earendil-works/pi-ai": ">=1.8.0",
+    "@earendil-works/pi-coding-agent": ">=1.8.0",
+    "typebox": "^1.0.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "typescript": "^7.0.2"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "typecheck": "tsc --noEmit --strict --allowImportingTsExtensions --moduleResolution bundler --module esnext --target esnext --skipLibCheck index.ts",
+    "verify:pack": "node scripts/check-packed.mjs"
+  },
+  "files": [
+    "index.ts",
+    "restart.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "bundleDependencies": [
+    "@foliox/transparent-compact-pi"
+  ]
+}
