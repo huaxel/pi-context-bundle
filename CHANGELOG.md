@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Request projection in `/context`**: default to report-only, with session-scoped
+  apply and off controls. Projection never edits the saved session and does not
+  require the standalone projection extension.
+
 ## 0.2.0
 
 - **`/context`** — local view of Pi's usage estimate, rough retained-message counts, compaction checkpoints, staged handoff state, and whether the retained history would fit a handoff request for the active model.

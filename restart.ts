@@ -1,3 +1,4 @@
+import type projection from "./projection.ts";
 /**
  * /restart — a deliberate handoff to a fresh session.
  * The agent may draft a handoff, but only the user can switch sessions.
@@ -215,7 +216,7 @@ function handoffPlan(model: { contextWindow: number; maxTokens?: number }, goalI
   return { goal, systemPrompt, requestText, maxTokens, budget };
 }
 
-export default function (pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof projection>) {
   let contextRevision = 0;
   let staged: { sessionId: string; handoff: string } | undefined;
   let pins: string[] = [];
@@ -283,14 +284,21 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("context", {
-    description: "Inspect context budget, retained messages, and restart state locally",
+    description: "Inspect retained context, request projection, and restart state locally",
     handler: async (args, ctx) => {
       if (ctx.mode !== "tui") {
         ctx.ui.notify("/context requires interactive mode", "error");
         return;
       }
-      if (args.trim()) {
-        ctx.ui.notify("Usage: /context (no arguments)", "info");
+      const input = args.trim();
+      if (input) {
+        const mode = /^projection\s+(apply|report|off)$/.exec(input)?.[1];
+        if (requestProjection && (mode === "apply" || mode === "report" || mode === "off")) {
+          requestProjection.setMode(mode);
+          ctx.ui.notify(`Request projection: ${mode} (this session only).`, "info");
+          return;
+        }
+        ctx.ui.notify("Usage: /context [projection apply|report|off]", "info");
         return;
       }
       const sm = ctx.sessionManager;
@@ -328,8 +336,10 @@ export default function (pi: ExtensionAPI) {
         ...(breakdown.length ? breakdown : ["No retained message text counted."]),
         "Excludes system prompt, tool definitions, provider framing, and opaque checkpoints; not a request-size breakdown.",
         "",
-        ...readiness,
         `Compaction checkpoints on this branch: ${checkpoints.length}${native}`,
+        ...(requestProjection ? ["", ...requestProjection.inspect()] : []),
+        "",
+        ...readiness,
         ...(compactionFailed ? ["Last compaction failed; /restart is available."] : []),
         staged?.sessionId === sm.getSessionId() ? "Handoff staged — /restart --staged" : "No handoff staged.",
       ].join("\n"));

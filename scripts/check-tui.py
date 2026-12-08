@@ -121,7 +121,7 @@ class Terminal:
 
 
 @contextmanager
-def running_pi(stage, tool_lookup=False, long_draft=False):
+def running_pi(stage, tool_lookup=False, long_draft=False, seed_projection=False):
     with ThreadingHTTPServer(("127.0.0.1", 0), Stub) as server, tempfile.TemporaryDirectory() as work:
         server.stage = stage
         server.tool_lookup = tool_lookup
@@ -134,7 +134,7 @@ def running_pi(stage, tool_lookup=False, long_draft=False):
         config = {"providers": {provider: {
             "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
             "api": "openai-completions", "apiKey": "dummy",
-            "models": [{"id": model, "contextWindow": 4096, "maxTokens": 512}],
+            "models": [{"id": model, "contextWindow": 200_000 if seed_projection else 4096, "maxTokens": 512}],
         } for provider, model in (("smoke", MODEL), ("draft", DRAFT_MODEL))}}
         (profile / "models.json").write_text(json.dumps(config), encoding="utf-8")
         env = {"PATH": os.environ["PATH"], "HOME": work, "TERM": "xterm-256color", "LANG": "C.UTF-8"}
@@ -143,6 +143,12 @@ def running_pi(stage, tool_lookup=False, long_draft=False):
             "--session-dir", str(sessions), "--model", f"smoke/{MODEL}",
             "-ne", "-ns", "-np", "-nc", "-na", "--no-mcp", "--no-builtin-tools", "-e", str(ROOT / "index.ts"),
         ]
+        if seed_projection:
+            session = subprocess.check_output(
+                ["node", str(ROOT / "scripts/seed-projection-session.mjs"), work, str(sessions)],
+                env=env, text=True, timeout=10,
+            ).strip()
+            cmd.extend(["--session", session])
         threading.Thread(target=server.serve_forever, daemon=True).start()
         master, slave = pty.openpty()
         proc = None
@@ -260,10 +266,15 @@ class RestartSmokeTest(unittest.TestCase):
 
             tui.send(b"/context\r")
             tui.expect("Context inspector")
-            tui.expect("Retained conversation")
+            tui.expect("User messages:")
+            tui.expect("Request projection: report only.")
             tui.expect("Handoff readiness")
             tui.expect("Handoff staged — /restart --staged")
             tui.send(b"\r")  # The preview must not send a prompt or consume the draft.
+            tui.send(b"/context projection apply\r")
+            tui.expect("Request projection: apply (this session only).")
+            tui.send(b"/context projection off\r")
+            tui.expect("Request projection: off (this session only).")
             review()
             tui.send(b"\x1b")
             review()  # Cancelling must preserve the draft without submitting it.
@@ -273,6 +284,52 @@ class RestartSmokeTest(unittest.TestCase):
             tui.expect("Stub child turn complete.")
             self.assertEqual([history_request(req) for req in requests], [False, False, False])
             self.assert_linked_child(sessions, "Staged draft. Approved.")
+
+
+    def test_projection_changes_only_the_wire_request_and_can_be_reversed(self):
+        with running_pi(stage=False, seed_projection=True) as (tui, sessions, requests):
+            original = next(sessions.glob("*.jsonl"))
+            before = original.read_bytes()
+            self.assertIn(b"PROJECTION_PRIVATE_MIDDLE_0;", before)
+
+            def message_text(message):
+                content = message.get("content")
+                if isinstance(content, str):
+                    return content
+                return "".join(block["text"] for block in (content or []) if block.get("type") == "text")
+
+            def send_and_capture(text):
+                tui.send(f"{text}\r".encode())
+                tui.expect("Stub parent turn complete.")
+                request = requests[-1]
+                self.assertEqual(message_text(request["messages"][-1]), text)
+                return request["messages"]
+
+            def old_result(messages):
+                return next(message_text(m) for m in messages if m.get("tool_call_id") == "call_read_0")
+
+            report = send_and_capture("Inspect the synthetic session in report mode.")
+            self.assertIn("PROJECTION_PRIVATE_MIDDLE_0;", old_result(report))
+            self.assertNotIn("[context projection]", json.dumps(report))
+            tui.send(b"/context projection apply\r")
+            tui.expect("Request projection: apply (this session only).")
+            applied = send_and_capture("Inspect the synthetic session with projection applied.")
+            self.assertIn("[context projection]", old_result(applied))
+            self.assertNotIn("PROJECTION_PRIVATE_MIDDLE_0;", json.dumps(applied))
+            self.assertIn("PROJECTION_PRIVATE_MIDDLE_31;", json.dumps(applied), "recent results stay verbatim")
+            self.assertIn("Synthetic user turn 0", json.dumps(applied))
+            self.assertIn("Synthetic assistant turn 0", json.dumps(applied))
+            self.assertTrue(any("Do not infer missing details" in str(m.get("content"))
+                                for m in applied if m["role"] in ("system", "developer")))
+            tui.send(b"/context projection off\r")
+            tui.expect("Request projection: off (this session only).")
+            off = send_and_capture("Inspect the synthetic session with projection disabled.")
+            self.assertEqual(old_result(off), old_result(report))
+            self.assertNotIn("[context projection]", json.dumps(off))
+            self.assertEqual(len(requests), 3)
+            saved = original.read_bytes()
+            self.assertTrue(saved.startswith(before), "all existing JSONL bytes must stay unchanged")
+            self.assertNotIn(b"[context projection]", saved)
 
 
 if __name__ == "__main__":

@@ -375,7 +375,7 @@ test("context inspector distinguishes unknown usage and opaque checkpoints", asy
   assert.match(f.reviews[0], /Last compaction failed/);
   assert.match(f.reviews[0], /No handoff staged/);
   await f.inspect("unexpected");
-  assert.match(f.notifications.at(-1)[0], /no arguments/);
+  assert.match(f.notifications.at(-1)[0], /Usage: \/context/);
   assert.equal(f.reviews.length, 1);
 });
 

@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import projection from "./projection.ts";
 import restart from "./restart.ts";
 import parentContext from "./parent-context.ts";
 
@@ -15,6 +16,6 @@ export default async function contextBundle(pi: ExtensionAPI) {
   await transparentCompact(pi);
   const skill = resolve(dirname(entry), "../skills/context-retrieval/SKILL.md");
   pi.on("resources_discover", () => ({ skillPaths: [skill] }));
-  restart(pi);
+  restart(pi, projection(pi));
   parentContext(pi);
 }

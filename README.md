@@ -1,12 +1,11 @@
 # Pi Context Bundle
 
-One extension for verbatim checkpoints, recovery, and user-reviewed session
-handoffs. Transparent Compact owns compaction and recovery; this package adds
+One extension for verbatim checkpoints, recovery, request projection, and
+user-reviewed session handoffs. Transparent Compact owns compaction and recovery; this package adds
 `/restart` and a `propose_restart` tool that can draft, but never start, a new
 session, plus local inspection (`/context`), parent-session recovery
 (`/context-parent`, `parent_lookup`), and session-scoped pinned constraints
-(`/pin`). No VCC, request projection, or automatic
-restarts are included.
+(`/pin`). No VCC or automatic restarts are included.
 
 ## Local trial
 
@@ -23,8 +22,6 @@ supports directly. The trial does not change settings or migrate old sessions.
 
 Set `MECH_COMPACT_MAIN_AGENT_LOOKUP=1` **before** launching a fresh session to
 try direct search/list/read tools instead of `context_lookup` / `context_expand`.
-Projection is a separate experiment in `pi-context-projection`, not part of this
-package.
 
 At a phase boundary, the model can call `propose_restart`. Run `/restart --staged`
 to review and submit its draft before sending another message or changing
@@ -79,9 +76,30 @@ rough retained-message counts by category, compaction checkpoints on the active
 branch, and staged handoff state. The category figures reflect the saved session
 projection after compaction and context edits, not the final provider request.
 
-Do not enable the bundle alongside standalone Transparent Compact, VCC, or
-`restart.ts`. During cutover, replace those registrations in one change; the
-pinned Transparent Compact implementation remains a dependency here.
+### Request projection
+
+The same inspector shows the **last measured request**, separately from the saved
+conversation and compaction checkpoints. A new session starts in **report only**:
+no requests are changed. Use `/context projection apply` to opt in for this
+session, `/context projection report` to measure without trimming, or
+`/context projection off` to stop measuring. No settings or measurement logs
+are written by projection.
+
+Apply mode can omit old reasoning replay and shorten old tool arguments, tool
+results, and tool-generated images in the request only. It preserves dialogue,
+user attachments, the recent tail, and recovery results. It makes no session
+edits, so switching to report or off stops omitting material on future requests.
+Existing compaction still applies. Estimates exclude the system prompt, tool
+definitions, provider framing, and cache pricing; they are not billed savings.
+Projection uses a batched age horizon and a cache-cost heuristic. This version
+only projects OpenAI Completions, OpenAI Responses, Codex Responses, and Azure
+OpenAI Responses. It skips opaque Codex checkpoints and checkpoints with explicit
+full-fidelity retention, so those choices take precedence.
+
+Do not enable the bundle alongside standalone Transparent Compact, VCC,
+`restart.ts`, or `pi-context-projection`. Load the bundle on its own; its
+projection is adapted from that standalone package and its single compactor
+remains the pinned Transparent Compact dependency.
 
 ## Project-scoped trial with your normal tools
 
@@ -126,8 +144,10 @@ and network access disabled. It checks that Transparent Compact and its skill
 ship in the artifact, while Pi host libraries and local settings do not. It does
 not publish anything.
 
-On Linux, `npm run test:tui` drives both restart paths in a real Pi terminal via
-Python 3's standard library. The test uses an isolated profile, temporary
-sessions, and a loopback stub provider; it never uses real credentials or
-conversation history. CI runs the unit, type, and package checks on Linux and
-Windows, and the TUI smoke tests on Linux.
+`npm run test:tui` drives both restart paths and projection mode changes in a
+real Pi terminal via Python 3's standard library. It captures OpenAI Completions
+requests at a loopback stub and verifies that apply mode omits old tool output,
+off mode restores it to the request, and the original session bytes remain
+unchanged. The test uses an isolated profile and synthetic sessions; it measures
+neither billed savings nor provider cache behavior. CI runs the unit, type, and
+package checks on Linux and Windows, and the TUI smoke tests on Linux.

@@ -1,7 +1,7 @@
 {
   "name": "@juanbenjumea/pi-context-bundle",
   "version": "0.2.0",
-  "description": "One Pi extension for verbatim checkpoints, recovery, and user-reviewed session handoffs",
+  "description": "One Pi extension for verbatim checkpoints, recovery, request projection, and reviewed session handoffs",
   "type": "module",
   "license": "MIT",
   "author": "Juan Benjumea",
@@ -43,6 +43,8 @@
     "index.ts",
     "restart.ts",
     "parent-context.ts",
+    "projection.ts",
+    "projection-policy.ts",
     "README.md",
     "LICENSE",
     "CHANGELOG.md"

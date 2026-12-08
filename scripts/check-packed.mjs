@@ -17,6 +17,7 @@ try {
   const files = artifact.files.map(({ path }) => path);
   assert.ok(files.includes("node_modules/@foliox/transparent-compact-pi/extensions/index.ts"));
   assert.ok(files.includes("node_modules/@foliox/transparent-compact-pi/skills/context-retrieval/SKILL.md"));
+  assert.ok(files.includes("projection.ts") && files.includes("projection-policy.ts"));
   assert.ok(files.includes("CHANGELOG.md"), "release notes ship with the package");
   assert.ok(!files.some((path) => path.startsWith("node_modules/@earendil-works/") || path.startsWith("node_modules/typebox/")));
   assert.ok(!files.some((path) => path.startsWith(".pi/")), "local pilot settings do not ship");
@@ -29,6 +30,7 @@ try {
   assert.equal(extensions.length, 1);
   const [bundle] = extensions;
   assert.equal(bundle.handlers.get("session_before_compact")?.length, 1);
+  assert.equal(bundle.handlers.get("context_with_system")?.length, 2, "compactor framing and projection both load");
   assert.ok(bundle.tools.has("context_lookup") && bundle.tools.has("propose_restart") && bundle.tools.has("parent_lookup"));
   assert.ok(bundle.commands.has("restart") && bundle.commands.has("context") && bundle.commands.has("context-parent"));
   const [discover] = bundle.handlers.get("resources_discover");

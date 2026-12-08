@@ -28,7 +28,7 @@ async function run(direct) {
 
   assert.equal(handlers("session_before_compact").length, 1, "one extension owns compaction");
   assert.equal(extension.tools.has("vcc_recall"), false);
-  assert.equal(extension.commands.has("ctxproj"), false, "projection is off by default");
+  assert.equal(extension.commands.has("ctxproj"), false, "projection controls live under /context");
   const sessionManager = SessionManager.inMemory(process.cwd());
   runtime.getSettings = () => ({ transparentCompact: { capMode: "off" } });
   runtime.appendEntry = (...args) => sessionManager.appendCustomEntry(...args);
