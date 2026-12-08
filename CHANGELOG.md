@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - **Request projection in `/context`**: default to report-only, with session-scoped
   apply and off controls. Projection never edits the saved session and does not
