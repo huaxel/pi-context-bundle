@@ -33,12 +33,18 @@ try {
     const {extensions,errors,runtime}=await loadExtensions([join(file,'extensions/index.ts')],process.cwd());
     assert.deepEqual(errors,[]);
     assert.equal(extensions.length,1);
-    const {handlers}=extensions[0];
+    const {handlers,commands}=extensions[0];
     assert.equal(handlers.get('session_before_compact').length,1);
     const sm=SessionManager.inMemory(process.cwd());
-    runtime.getSettings=()=>({transparentCompact:{capMode:'on',maxSummaryChars:3000}});
+    let capMode='on';
+    runtime.getSettings=()=>({transparentCompact:{capMode,maxSummaryChars:3000}});
     runtime.appendEntry=(...args)=>sm.appendCustomEntry(...args);
-    const ctx={cwd:process.cwd(),mode:'tui',model:{contextWindow:200000},sessionManager:sm,ui:{notify(){},setStatus(){}}};
+    runtime.getActiveTools=()=>[];
+    runtime.getAllTools=()=>[];
+    const notices=[];
+    const ctx={cwd:process.cwd(),mode:'tui',hasUI:true,model:{contextWindow:200000},sessionManager:sm,
+      getSystemPrompt:()=>'',isIdle:()=>true,hasPendingMessages:()=>false,
+      ui:{notify(text,level){notices.push({text,level});},setStatus(){}},abort(){throw Error('unexpected abort');}};
     for(const handler of handlers.get('session_start')??[]) await handler({type:'session_start',reason:'startup'},ctx);
     const time=Date.UTC(2026,11,9);
     const append=(role,text)=>sm.appendMessage({role,content:[{type:'text',text}],timestamp:time});
@@ -60,7 +66,20 @@ try {
       return {summary,details};
     }
     const fill=()=>prefix.slice(2,-1).forEach(message=>append(...message));
-    return {sm,id,compact,fill};
+    const editPin=async target=>{
+      const prior=notices.length;
+      await commands.get('trial-retain-prose').handler(target,ctx);
+      assert.deepEqual(notices.slice(prior).filter(n=>n.level==='error'),[]);
+    };
+    const requestText=()=>{
+      let messages=sm.buildSessionContext().messages;
+      for(const handler of handlers.get('context_with_system')??[]) messages=handler({type:'context_with_system',messages},ctx)?.messages??messages;
+      return messages.map(m=>m.summary??(typeof m.content==='string'?m.content:m.content?.map(b=>b.text??'').join('')??'')).join('\n');
+    };
+    const promptOnCap=select=>{ capMode='warn'; ctx.ui.select=select; };
+    const setPicker=select=>{ctx.ui.select=select;};
+    const invokeInvalidPin=async target=>{ const prior=notices.length; await commands.get('trial-retain-prose').handler(target,ctx); return notices.slice(prior); };
+    return {sm,id,compact,fill,editPin,requestText,promptOnCap,setPicker,invokeInvalidPin};
   }
   const base=await (await setup(original)).compact();
   const noop=await (await setup(trial)).compact();
@@ -96,6 +115,73 @@ try {
   assert(!filtered.summary.includes(row));
   assert.match(filtered.summary,/Turn manually filtered/);
   console.log('Pass: real aside filtering wins over the prose pin');
+
+  const immediate=await setup(trial,{pin:true});
+  await immediate.compact();
+  const compactEntry=immediate.sm.getLeafEntry();
+  const pinBefore=immediate.sm.getBranch();
+  const replacement=pinBefore.find(e=>e.type==='message' && e.message.role==='user' && e.message.content.some(b=>b.text?.startsWith('Checklist item 01')));
+  assert(replacement);
+  assert(immediate.requestText().includes(row));
+  await immediate.editPin('clear');
+  assert(!immediate.requestText().includes(row));
+  assert.equal(immediate.sm.getBranch().filter(e=>e.type==='compaction').length,1);
+  assert.equal(immediate.sm.getLeafEntry().data.compactionId,compactEntry.id);
+  assert.deepEqual(immediate.sm.getLeafEntry().data.prosePinUpdate,{op:'clear'});
+  await immediate.editPin(immediate.id);
+  assert(immediate.requestText().includes(row));
+  await immediate.editPin(replacement.id);
+  assert(!immediate.requestText().includes(row));
+  assert(immediate.requestText().includes(replacement.message.content[0].text));
+  assert.equal(immediate.sm.getBranch().filter(e=>e.type==='compaction').length,1);
+  assert.equal(immediate.sm.getLeafEntry().data.prosePinUpdate.entryId,replacement.id);
+  console.log('Pass: clear, set, and replace take effect in the next request without recompaction');
+
+  const cancelled=await setup(trial,{pin:true});
+  await cancelled.compact();
+  const leaf=cancelled.sm.getLeafId();
+  let prompted=0;
+  cancelled.promptOnCap(()=>{prompted++;return 'Cancel checkpoint update';});
+  await cancelled.editPin('clear');
+  assert.equal(prompted,1);
+  assert.equal(cancelled.sm.getLeafId(),leaf);
+  assert(cancelled.requestText().includes(row));
+  console.log('Pass: cancelling checkpoint review changes neither the saved revision nor the effective pin');
+
+  const picked=await setup(trial,{pin:true});
+  await picked.compact();
+  const expected=picked.sm.getBranch().find(e=>e.type==='message' && e.message.role==='user' && e.message.content.some(b=>b.text?.startsWith('Checklist item 24')));
+  assert(expected);
+  picked.setPicker((_title,labels)=>{
+    assert(labels.length<=25);
+    assert(labels.includes('Clear current prose pin'));
+    return labels.find(label=>label.startsWith(`${expected.id}:`));
+  });
+  await picked.editPin('');
+  assert.equal(picked.sm.getLeafEntry().data.prosePinUpdate.entryId,expected.id);
+  assert(!picked.requestText().includes(row));
+  let before=picked.sm.getLeafId();
+  picked.setPicker(()=>undefined);
+  await picked.editPin('');
+  assert.equal(picked.sm.getLeafId(),before);
+  const revisionCount=()=>picked.sm.getBranch().filter(e=>e.type==='custom' && e.customType==='transparent-compact:filter-revision').length;
+  const revisions=revisionCount();
+  picked.setPicker((_title,labels)=>{picked.sm.appendCustomEntry('fixture:leaf-moved',{});return labels[0];});
+  await picked.editPin('');
+  assert.equal(revisionCount(),revisions);
+  assert.equal(picked.sm.getLeafEntry().customType,'fixture:leaf-moved');
+  picked.setPicker((_title,labels)=>labels.find(label=>label==='Clear current prose pin'));
+  await picked.editPin('');
+  assert.deepEqual(picked.sm.getLeafEntry().data.prosePinUpdate,{op:'clear'});
+  console.log('Pass: picker selects by source, supports clear, and leaves state alone on cancellation or branch movement');
+
+  const hidden=await setup(trial,{filter:true});
+  await hidden.compact();
+  before=hidden.sm.getLeafId();
+  const rejected=await hidden.invokeInvalidPin(hidden.id);
+  assert.equal(rejected.at(-1)?.level,'error');
+  assert.equal(hidden.sm.getLeafId(),before);
+  console.log('Pass: direct source selection rejects a filtered turn');
 
 } finally {
   rmSync(scratch,{recursive:true});

@@ -1,40 +1,192 @@
 --- a/extensions/index.ts
 +++ b/extensions/index.ts
-@@ -53,6 +53,7 @@
+@@ -53,6 +53,8 @@
  import { CHECKPOINT_EXPLANATION, RECOVERY_HISTORY_NOTE, FIDELITY_EXPLANATION, fidelityMessages, fidelitySpans, locateSlots, expandCheckpoint, frameCheckpoint,
    messageTokens, previewMessages, checkCheckpointBudget, checkContextBudget, isExpandedCheckpoint, checkpointContextMessages, retainedTailMessages, estimateContext } from "./lib/turn-context.js";
  import type { ContextEstimate, NoticeTokens, TurnFidelities, TurnSelection, TurnSlot } from "./lib/turn-context.js";
-+import { retainPinnedProse } from "./lib/prose-retention.js";
++import { makeProsePin, PROSE_PIN_ENTRY, prosePinChoices, retainPinnedProse } from "./lib/prose-retention.js";
++import type { ProsePinUpdate } from "./lib/prose-retention.js";
 
  // ============================================================================
  // Configuration
-@@ -959,7 +960,9 @@
+@@ -649,6 +651,7 @@
+   slots?: TurnSlot[];
+   readRetention: ReadRetention;
+   expansionTargets: ExpansionTarget[];
++  prosePinUpdate?: ProsePinUpdate;
+ }
+
+ function checkpointLocations(entries: SessionEntry[]): LocationEntry[] {
+@@ -879,6 +882,7 @@
+   now: string;
+   spanLines: string[]; // this compaction's own span, un-capped
+   revisedAt?: string; // rebuild existing spans only; no new compaction or boundary
++  prosePinUpdate?: ProsePinUpdate;
+   spanTools?: ToolLines; // display records; no raw command/program payloads
+   locations?: LocationEntry[];
+   spanTurnIds?: (string | null)[];
+@@ -959,7 +963,9 @@
      }
      return rows;
    });
 -  const capped = capSpans(allSpans, maxChars === undefined ? undefined : Math.max(500, maxChars - overhead), dictionaryCost, guidance,
 +  const lineBudget = maxChars === undefined ? undefined : Math.max(500, maxChars - overhead);
-+  const cappedSpans = lineBudget === undefined ? allSpans : retainPinnedProse(allSpans, opts.branchEntries, lineBudget, dictionaryCost(allLocationIds));
++  const cappedSpans = lineBudget === undefined ? allSpans : retainPinnedProse(allSpans, opts.branchEntries, lineBudget, dictionaryCost(allLocationIds), opts.prosePinUpdate);
 +  const capped = capSpans(cappedSpans, lineBudget, dictionaryCost, guidance,
      opts.expansionTargets && ((span, index, text, calls) => {
        for (const anchor of anchors[span].get(index) ?? []) {
          if (anchor.source.kind === "prose" && text === allSpans[span].lines[index]) continue;
+@@ -1609,8 +1615,8 @@
+
+   const filterTurns = {
+     description: "Choose checkpoint turn modes: pruned, prose, prose+tools or full; no compaction",
+-    handler: async (args: string, ctx: ExtensionContext, reads = false) => {
+-      const command = reads ? "/retain-reads" : "/filter-turns";
++    handler: async (args: string, ctx: ExtensionContext, reads = false, prosePinUpdate?: ProsePinUpdate) => {
++      const command = prosePinUpdate ? "/trial-retain-prose" : reads ? "/retain-reads" : "/filter-turns";
+       if (args.trim()) { ctx.ui.notify(`Usage: ${command}`, "error"); return; }
+       if (ctx.mode !== "tui" || !ctx.hasUI) {
+         ctx.ui.notify(`${command} requires the interactive terminal UI.`, "error"); return;
+@@ -1626,6 +1632,11 @@
+       const catalog = readCatalog(entries, ctx.cwd);
+       let retention = readRetentionState(entries, ctx, catalog);
+       if (!compaction) {
++        if (prosePinUpdate) {
++          pi.appendEntry(PROSE_PIN_ENTRY, prosePinUpdate);
++          ctx.ui.notify("Prose pin updated for future compactions.", "info");
++          return;
++        }
+         if (!reads) { ctx.ui.notify("/filter-turns requires an existing verbatim checkpoint. Use /compact-filtered to create one.", "error"); return; }
+         const sessionId = ctx.sessionManager.getSessionId(), leafId = ctx.sessionManager.getLeafId();
+         const result = await pickRetainedReads(ctx, catalog, retention, new Set(), new AbortController().signal);
+@@ -1672,7 +1683,7 @@
+         const cap = capSettings(entries, pi.getSettings());
+         const renderCheckpoint = (pruned: Set<string>, modes: TurnFidelities, placements: TurnSlot[], preview: boolean, presentation?: { shortened: boolean }, expansionTargets?: ExpansionTarget[]) => buildMechanicalSummary({
+           reason: canonical.span.reason, tokensBefore: compaction.tokensBefore, branchEntries: entries,
+-          now: canonical.span.at, revisedAt: new Date().toISOString(), spanLines: [], filteredTurnIds: [...pruned], fidelity: modes, slots: placements, presentation, expansionTargets,
++          now: canonical.span.at, revisedAt: new Date().toISOString(), prosePinUpdate, spanLines: [], filteredTurnIds: [...pruned], fidelity: modes, slots: placements, presentation, expansionTargets,
+           firstKeptEntryId: compaction.firstKeptEntryId,
+           ...checkpointEvidence(entries, compaction.firstKeptEntryId, ctx.cwd,
+             retention, canonical.readFiles, canonical.modifiedFiles, pruned),
+@@ -1717,16 +1728,16 @@
+               fidelity: Boolean(Object.keys(previousFidelity).length) === Boolean(Object.keys(modes).length) ? 0 : estimated.noticeTokens.fidelity - original.noticeTokens.fidelity,
+             } : undefined };
+         };
+-        if (reads) {
++        if (reads && !prosePinUpdate) {
+           const result = await pickRetainedReads(ctx, catalog, retention, excluded, signal);
+           if (!result) return;
+           retention = result;
+-        } else {
++        } else if (!prosePinUpdate) {
+           const result = await pickFilteredTurns(ctx, choices, signal, estimateSelection);
+           if (result === undefined) return;
+           applyTurnSelection(choices, result, preflags, excluded, keptAsides, fidelity);
+         }
+-        if (unchanged(excluded, keptAsides, fidelity) && sameRetention()) {
++        if (!prosePinUpdate && unchanged(excluded, keptAsides, fidelity) && sameRetention()) {
+           ctx.ui.notify("No checkpoint context changes.", "info"); return;
+         }
+         const expansionTargets: ExpansionTarget[] = [];
+@@ -1740,6 +1751,7 @@
+         }
+         pi.appendEntry(FILTER_REVISION_ENTRY, { compactionId: compaction.id, summary, readRetention: retention, expansionTargets,
+           filteredTurnIds: [...excluded], keptAsideTurnIds: [...keptAsides],
++          ...(prosePinUpdate ? { prosePinUpdate } : {}),
+           ...(Object.keys(fidelity).length ? { fidelity, slots } : {}) } satisfies FilterRevision);
+         ctx.ui.notify("Checkpoint context updated. No additional history compacted; recent messages and boundary unchanged.", "info");
+       } catch (error) {
+@@ -1748,6 +1760,33 @@
+     },
+   };
+
++  pi.registerCommand("trial-retain-prose", {
++    description: "Experimental: pick a prose pin, retain <user-entry-id>, or clear",
++    handler: async (args, ctx) => {
++      if (ctx.mode !== "tui" || !ctx.hasUI || !ctx.isIdle() || ctx.hasPendingMessages()) {
++        ctx.ui.notify("Wait until the terminal session is idle before changing the prose pin.", "warning"); return;
++      }
++      const entries = ctx.sessionManager.getBranch();
++      const excluded = new Set(filteredTurns(entries));
++      const target = args.trim();
++      let update: ProsePinUpdate | undefined;
++      if (!target) {
++        const options = prosePinChoices(entries, excluded);
++        if (!options.size) { ctx.ui.notify("No eligible user messages on this branch.", "info"); return; }
++        const sessionId = ctx.sessionManager.getSessionId(), leafId = ctx.sessionManager.getLeafId();
++        const selected = await ctx.ui.select("Retain verbatim user prose", [...options.keys()]);
++        if (selected === undefined) return;
++        if (ctx.sessionManager.getSessionId() !== sessionId || ctx.sessionManager.getLeafId() !== leafId) {
++          ctx.ui.notify("Session changed; prose pin selection cancelled.", "warning"); return;
++        }
++        update = options.get(selected);
++      } else if (target === "clear") update = { op: "clear" };
++      else if (!excluded.has(target)) update = makeProsePin(entries, target);
++      if (!update) { ctx.ui.notify("Use a current, unfiltered, short, text-only user entry ID, or clear.", "error"); return; }
++      await filterTurns.handler("", ctx, false, update);
++    },
++  });
++
+   pi.registerCommand("compact-filtered", {
+     description: "Run ordinary compaction, then open checkpoint turn controls",
+     handler: async (args, ctx) => {
 --- /dev/null
 +++ b/extensions/lib/prose-retention.ts
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,76 @@
++import { stripVTControlCharacters } from "node:util";
 +import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 +import { expansionDigest } from "./context-expansion.js";
 +import { originalProjection } from "./turn-context.js";
 +import type { TurnSpan } from "./turn-filter.js";
 +
-+// Disposable trial: test fixture writes this branch-local entry. No public UI.
++// Disposable trial: one user-selected source, scoped to the current branch.
 +export const PROSE_PIN_ENTRY = "transparent-compact:trial-prose-pin";
++export type ProsePinUpdate = { op: "set"; entryId: string; digest: string } | { op: "clear" };
 +const MAX_ROW_CHARS = 500;
 +
-+export function retainPinnedProse<T extends TurnSpan>(spans: T[], branch: SessionEntry[], lineBudget: number, dictionaryChars: number): T[] {
-+  const entry = branch.findLast(e => e.type === "custom" && e.customType === PROSE_PIN_ENTRY);
-+  if (entry?.type !== "custom") return spans;
-+  const pin = entry.data as { op?: string; entryId?: string; digest?: string } | undefined;
++function prosePinCandidate(entryId: string, messages: ReturnType<typeof originalProjection>[number]["messages"]) {
++  if (messages.length !== 1 || messages[0].role !== "user") return;
++  const content = messages[0].content;
++  if (typeof content !== "string" && (!content.length || content.some(block => block.type !== "text"))) return;
++  const text = typeof content === "string" ? content : content.map(block => block.type === "text" ? block.text : "").join("\n");
++  if (!text.trim() || text.length + 9 > MAX_ROW_CHARS) return;
++  return { update: { op: "set" as const, entryId, digest: expansionDigest(content) }, text };
++}
++
++export function makeProsePin(branch: SessionEntry[], entryId: string): ProsePinUpdate | undefined {
++  const messages = originalProjection(branch).find(e => e.sourceEntry.id === entryId)?.messages;
++  return messages && prosePinCandidate(entryId, messages)?.update;
++}
++
++export function prosePinChoices(branch: SessionEntry[], excluded: Set<string>) {
++  const options = new Map<string, ProsePinUpdate>();
++  const active = activeProsePin(branch);
++  for (const {sourceEntry, messages} of originalProjection(branch).slice().reverse()) {
++    if (excluded.has(sourceEntry.id)) continue;
++    const candidate = prosePinCandidate(sourceEntry.id, messages);
++    if (!candidate) continue;
++    const preview = stripVTControlCharacters(candidate.text).replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/\s+/gu, " ").trim();
++    const chars = Array.from(preview);
++    const label = `${sourceEntry.id}${active?.op === "set" && active.entryId === sourceEntry.id ? " (pinned)" : ""}: ${chars.slice(0, 100).join("")}${chars.length > 100 ? "…" : ""}`;
++    options.set(label, candidate.update);
++    if (options.size >= 24) break;
++  }
++  if (active?.op === "set") options.set("Clear current prose pin", { op: "clear" });
++  return options;
++}
++
++function activeProsePin(branch: SessionEntry[]) {
++  for (let i = branch.length - 1; i >= 0; i--) {
++    const e = branch[i];
++    if (e.type !== "custom") continue;
++    if (e.customType === PROSE_PIN_ENTRY) return e.data as ProsePinUpdate | undefined;
++    if (e.customType === "transparent-compact:filter-revision" && e.data && typeof e.data === "object" && "prosePinUpdate" in e.data)
++      return e.data.prosePinUpdate as ProsePinUpdate | undefined;
++  }
++}
++
++export function retainPinnedProse<T extends TurnSpan>(spans: T[], branch: SessionEntry[], lineBudget: number, dictionaryChars: number, update?: ProsePinUpdate): T[] {
++  const pin = update ?? activeProsePin(branch);
 +  if (pin?.op !== "set" || typeof pin.entryId !== "string" || typeof pin.digest !== "string") return spans;
 +  const source = originalProjection(branch).find(e => e.sourceEntry.id === pin.entryId)?.messages;
 +  if (source?.length !== 1 || source[0].role !== "user") return spans;
