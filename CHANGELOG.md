@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Keep reasoning replay intact on both Chat Completions and Responses. Preserve
+  Responses item IDs to avoid duplicate tool results.
+- Keep an applied projection horizon when the cache-cost gate rejects advancing
+  it, and base argument aging and savings limits on the batched horizon.
+  Evaluate new batches using additional savings after the cap and notice cost,
+  and partially shorten a large text result when it would exceed the cap.
+- Trigger refetch protection only for new tool calls with the same identifiable
+  target. Long targets no longer match on a shared prefix.
+- Preserve direct recovery results, cancel parent lookup between reads, and
+  close parent files if validation fails. Scan long parent records without
+  re-scanning their accumulated text after every read.
+- Use the same handoff budget checks in `/context` and `/restart`, and honor
+  the active filter revision when drafting a handoff.
+
 ## 0.3.0
 
 - **Request projection in `/context`**: default to report-only, with session-scoped

@@ -7,10 +7,9 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { type Message, uuidv7 } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
   BorderedLoader,
-  buildSessionContext,
   convertToLlm,
   estimateTokens,
   serializeConversation,
@@ -151,6 +150,36 @@ export function extractHandoffText(response: {
   return text || null;
 }
 
+// Transparent Compact applies filter revisions in its request hook, not in
+// Pi's saved projection. Never send the superseded summary in a handoff.
+function handoffHistory(messages: AgentMessage[], branch: SessionEntry[]) {
+  const index = branch.findLastIndex((entry) => entry.type === "compaction");
+  const checkpoint = branch[index];
+  type CheckpointText = { kind?: string; fidelity?: object; compactionId?: string; summary?: unknown };
+  if (checkpoint?.type !== "compaction") return { messages, note: "" };
+  const details = checkpoint.details as CheckpointText | undefined;
+  if (details?.kind !== "mech-compact") return { messages, note: "" };
+
+  const revision = branch.slice(index + 1).findLast((entry) => entry.type === "custom"
+    && entry.customType === "transparent-compact:filter-revision"
+    && (entry.data as CheckpointText | undefined)?.compactionId === checkpoint.id);
+  const effective = revision?.type === "custom" ? revision.data as CheckpointText : details;
+  if (revision && typeof effective.summary !== "string") {
+    return {
+      messages: messages.filter((message) => message.role !== "compactionSummary"),
+      note: "The revised checkpoint could not be read; its text is excluded from the textual handoff.",
+    };
+  }
+  const summary = revision ? effective.summary : undefined;
+  return {
+    messages: typeof summary !== "string" ? messages : messages.map((message) =>
+      message.role === "compactionSummary" ? { ...message, summary } : message),
+    note: Object.keys(effective.fidelity ?? {}).length
+      ? "Full-fidelity turns restored by Transparent Compact are not expanded in the textual handoff."
+      : "",
+  };
+}
+
 function withoutPrivateReasoning(messages: AgentMessage[]): AgentMessage[] {
   return messages.map((message) => {
     if (message.role !== "assistant") return message;
@@ -214,6 +243,10 @@ function handoffPlan(model: { contextWindow: number; maxTokens?: number }, goalI
   const budget = (model.contextWindow - maxTokens - REQUEST_OVERHEAD_TOKENS) * BYTES_PER_TOKEN
     - Buffer.byteLength(systemPrompt) - Buffer.byteLength(requestText(""));
   return { goal, systemPrompt, requestText, maxTokens, budget };
+}
+
+function canFitHandoff(plan: ReturnType<typeof handoffPlan>): boolean {
+  return Number.isSafeInteger(plan.budget) && plan.budget > Buffer.byteLength(HISTORY_OMITTED) && plan.maxTokens > 0;
 }
 
 export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof projection>) {
@@ -308,8 +341,9 @@ export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof
       const headline = !usage ? "Pi usage estimate unavailable." : usage.tokens === null
         ? `Pi usage unknown · context window ${count(usage.contextWindow)} tokens`
         : `Pi usage estimate: ${count(usage.tokens)} / ${count(usage.contextWindow)} tokens${percent}`;
+      const messages = sm.buildSessionProjection().messages;
       const totals = new Map<string, number>();
-      for (const message of sm.buildSessionProjection().messages) {
+      for (const message of messages) {
         const category = contextCategory(message);
         if (!category) continue;
         const estimate = estimateTokens(message);
@@ -318,16 +352,17 @@ export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof
       const breakdown = [...totals].sort(([a, x], [b, y]) => y - x || a.localeCompare(b))
         .map(([category, tokens]) => `${category}: ~${count(tokens)} tokens`);
       const model = ctx.model;
-      const messages = sm.buildSessionProjection().messages;
       const plan = model ? handoffPlan(model) : undefined;
-      const history = plan && Number.isSafeInteger(plan.budget) && plan.budget > 0
-        ? serializeRecentHistory(messages, plan.budget) : undefined;
+      const branch = sm.getBranch();
+      const source = handoffHistory(messages, branch);
+      const history = plan && canFitHandoff(plan)
+        ? serializeRecentHistory(source.messages, plan.budget) : undefined;
       const readiness = !model ? ["Handoff readiness: no active model."]
         : !history ? ["Handoff readiness: the model's window is too small for a textual handoff."]
         : [`Handoff readiness: ~${count(Math.round(Buffer.byteLength(history.text) / BYTES_PER_TOKEN))} of`
           + ` ~${count(Math.round(plan!.budget / BYTES_PER_TOKEN))} tokens of retained conversation`
           + `${history.truncated ? " — older text would be omitted from the handoff request." : " fit entirely."}`];
-      const checkpoints = sm.getBranch().filter((entry) => entry.type === "compaction");
+      const checkpoints = branch.filter((entry) => entry.type === "compaction");
       const native = hasNativeCodexCheckpoint(checkpoints) ? " (includes opaque Codex context)" : "";
       await ctx.ui.editor("Context inspector — local only; Enter and Esc both close", [
         headline,
@@ -340,6 +375,7 @@ export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof
         ...(requestProjection ? ["", ...requestProjection.inspect()] : []),
         "",
         ...readiness,
+        ...(history && source.note ? [source.note] : []),
         ...(compactionFailed ? ["Last compaction failed; /restart is available."] : []),
         staged?.sessionId === sm.getSessionId() ? "Handoff staged — /restart --staged" : "No handoff staged.",
       ].join("\n"));
@@ -471,7 +507,8 @@ export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof
       }
 
       const branch = sessionManager.getBranch();
-      const { messages } = buildSessionContext(branch, leaf);
+      const source = handoffHistory(sessionManager.buildSessionProjection().messages, branch);
+      const { messages } = source;
       if (!messages.length) {
         ctx.ui.notify("No conversation to transfer", "error");
         return;
@@ -487,8 +524,9 @@ export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof
         ctx.ui.notify("No model selected", "error");
         return;
       }
-      const { goal, systemPrompt, requestText, maxTokens, budget } = handoffPlan(model, options.goal, options.preset);
-      if (!Number.isSafeInteger(budget) || budget <= Buffer.byteLength(HISTORY_OMITTED) || !(maxTokens > 0)) {
+      const plan = handoffPlan(model, options.goal, options.preset);
+      const { goal, systemPrompt, requestText, maxTokens, budget } = plan;
+      if (!canFitHandoff(plan)) {
         ctx.ui.notify("The selected model's context window is too small for this handoff. Try a shorter goal or /restart --staged.", "error");
         return;
       }
@@ -501,7 +539,7 @@ export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof
       const draftTarget = `${model.provider}/${model.id}`;
       const sendHistory = await ctx.ui.confirm(
         "Send conversation history for handoff?",
-        `${scope} (excluding assistant reasoning) will be sent to ${draftTarget} to generate a handoff prompt. It may contain sensitive information. Continue?`,
+        `${scope} (excluding assistant reasoning) will be sent to ${draftTarget} to generate a handoff prompt. It may contain sensitive information.${source.note ? ` ${source.note}` : ""} Continue?`,
       );
       if (!checkCurrentBranch()) return;
       if (!sendHistory) {

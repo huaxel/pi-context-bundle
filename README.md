@@ -29,6 +29,9 @@ branches or sessions. `/restart [goal]` asks for consent to generate a
 handoff from retained conversation text, then lets you edit or cancel the draft
 before sending it in a new session. If the full retained text exceeds the request
 budget, generation uses only the most recent text and discloses that before sending.
+Generated handoffs honor the active `/filter-turns` revision instead of sending
+superseded checkpoint text. The consent dialog flags full-fidelity turns that
+won't be expanded in the textual handoff.
 `Ctrl+Shift+R` prepares the staged command when a draft is ready.
 
 Choose a preset to focus a generated handoff:
@@ -68,8 +71,9 @@ earlier detail: it returns verbatim excerpts with a source note, never a
 summary, and each call appears in the transcript as a tool call. Neither path
 follows more than the one recorded parent. Lookup only works in the original
 restart child (not a fork), for restarts made with this version whose parent
-file is still in the same session directory (at most 512 MiB and 400,000 entries;
-the scan keeps memory proportional to entry count, not transcript size).
+file is still in the same session directory (at most 512 MiB and 400,000 entries).
+The scan indexes entry links and buffers one record at a time; a single large
+record can still use substantial memory.
 
 Run `/context` for a local view of the active model's context usage estimate,
 rough retained-message counts by category, compaction checkpoints on the active
@@ -85,9 +89,10 @@ session, `/context projection report` to measure without trimming, or
 `/context projection off` to stop measuring. No settings or measurement logs
 are written by projection.
 
-Apply mode can omit old reasoning replay and shorten old tool arguments, tool
-results, and tool-generated images in the request only. It preserves dialogue,
-user attachments, the recent tail, and recovery results. It makes no session
+Apply mode can shorten old tool arguments, tool results, and tool-generated
+images in the request only. It preserves reasoning replay, dialogue, user
+attachments, the recent tail, and recovery results. Large text results can be
+partially shortened when full shortening would exceed the savings cap. It makes no session
 edits, so switching to report or off stops omitting material on future requests.
 Existing compaction still applies. Estimates exclude the system prompt, tool
 definitions, provider framing, and cache pricing; they are not billed savings.
@@ -146,8 +151,9 @@ not publish anything.
 
 `npm run test:tui` drives both restart paths and projection mode changes in a
 real Pi terminal via Python 3's standard library. It captures OpenAI Completions
-requests at a loopback stub and verifies that apply mode omits old tool output,
-off mode restores it to the request, and the original session bytes remain
-unchanged. The test uses an isolated profile and synthetic sessions; it measures
-neither billed savings nor provider cache behavior. CI runs the unit, type, and
+and Responses requests at a loopback stub and verifies that apply mode shortens
+old tool output, off restores it, and existing session bytes stay unchanged. The
+Responses test also checks that the reasoning item and tool call keep their
+replay IDs and that the call has exactly one result. These tests do not verify
+live provider acceptance or measure cache costs. CI runs the unit, type, and
 package checks on Linux and Windows, and the TUI smoke tests on Linux.

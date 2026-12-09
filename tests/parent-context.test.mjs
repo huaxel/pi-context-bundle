@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, stat, truncate, writeFile } from "node:fs/promises";
+import { mkdtemp, open, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -95,6 +95,47 @@ test("parent_lookup aborts instead of returning excerpts after cancellation", as
   assert.deepEqual(f.previews, []);
 });
 
+async function fileHandlePrototype(path) {
+  const handle = await open(path);
+  try {
+    return Object.getPrototypeOf(handle);
+  } finally {
+    await handle.close();
+  }
+}
+
+test("parent lookup stops after an in-flight read is aborted, even with few lines", async (t) => {
+  const f = await fixture(t);
+  f.parentEntries.at(-1).message.content = "x".repeat(2 * 1024 * 1024);
+  await f.write(f.parent, f.parentEntries);
+  const controller = new AbortController();
+  const prototype = await fileHandlePrototype(f.parent);
+  const read = prototype.read;
+  let handle;
+  const reads = t.mock.method(prototype, "read", async function (...args) {
+    handle = this;
+    const result = await read.apply(this, args);
+    controller.abort();
+    return result;
+  });
+  await assert.rejects(f.lookup("MARK", controller.signal), { name: "AbortError" });
+  assert.equal(reads.mock.callCount(), 1, "no more chunks read after cancellation");
+  assert.equal(handle.fd, -1, "the parent file was closed");
+});
+
+test("parent lookup closes the file if handle validation fails", async (t) => {
+  const f = await fixture(t);
+  const prototype = await fileHandlePrototype(f.parent);
+  let handle;
+  t.mock.method(prototype, "stat", async function () {
+    handle = this;
+    throw new Error("synthetic stat failure");
+  });
+  const result = await f.lookup("MARK");
+  assert.match(result.content[0].text, /Parent lookup unavailable/);
+  assert.equal(handle.fd, -1, "the parent file was closed");
+});
+
 test("parent preview is bounded to the newest six matching blocks", async (t) => {
   const f = await fixture(t);
   const later = f.parentEntries.at(-1);
@@ -127,6 +168,23 @@ test("parent lookup refuses unproven ancestry and oversized input", async (t) =>
   await f.run("MARK");
   assert.match(f.notices.at(-1), /at most 512 MiB/);
   assert.deepEqual(f.previews, []);
+});
+
+test("parent lookup preserves a split UTF-8 character in a long final JSONL record", async (t) => {
+  const f = await fixture(t);
+  const entries = f.parentEntries.slice(0, -1);
+  const last = f.parentEntries.at(-1);
+  const prefix = entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+  last.message.content = "UNICODE_NEEDLE";
+  const overhead = Buffer.byteLength(prefix + JSON.stringify(last).split("UNICODE_NEEDLE")[0]);
+  const padding = (1 << 20) - overhead - 1;
+  assert.ok(padding > 0);
+  last.message.content = `${"a".repeat(padding)}🦋 UNIQUE MARK ${"z".repeat(2 << 20)}`;
+  await writeFile(f.parent, prefix + JSON.stringify(last)); // Deliberately no final newline.
+  await f.setChild(f.parent, { sessionId: "parent", leaf: "later" });
+  const text = (await f.lookup("🦋 UNIQUE MARK")).content[0].text;
+  assert.ok(text.includes("🦋 UNIQUE MARK"), "the exact UTF-8 text survives a chunk boundary");
+  assert.equal(text.includes("�"), false);
 });
 
 test("parent lookup searches sessions larger than the old 32 MiB ceiling", async (t) => {

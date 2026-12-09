@@ -39,16 +39,17 @@ async function openParent(child: string, linked: string) {
   }
   if (!(await stat(path)).isFile()) throw new ParentLookupError("Parent is not a regular file.");
   const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-  const info = await handle.stat();
-  if (!info.isFile()) {
-    await handle.close();
-    throw new ParentLookupError("Parent is not a regular file.");
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new ParentLookupError("Parent is not a regular file.");
+    if (info.size > MAX_BYTES) {
+      throw new ParentLookupError(`Parent must be a regular file of at most ${MAX_BYTES / 1024 / 1024} MiB.`);
+    }
+    return { handle, size: info.size };
+  } catch (error) {
+    await handle.close().catch(() => {}); // Preserve the validation error.
+    throw error;
   }
-  if (info.size > MAX_BYTES) {
-    await handle.close();
-    throw new ParentLookupError(`Parent must be a regular file of at most ${MAX_BYTES / 1024 / 1024} MiB.`);
-  }
-  return { handle, size: info.size };
 }
 
 function parentTarget(ctx: ExtensionContext): Target | undefined {
@@ -80,7 +81,7 @@ function blockExcerpt(role: unknown, block: RecordData | undefined, matcher: Reg
   return `${role}\n${start ? "…" : ""}${block.text.slice(start, end)}${end < block.text.length ? "…" : ""}`;
 }
 
-/** Streams session entries without ever holding the transcript in memory. */
+/** Streams session entries, buffering at most one unfinished record across reads. */
 async function streamEntries(
   handle: FileHandle,
   size: number,
@@ -89,7 +90,7 @@ async function streamEntries(
   onEntry: (entry: RecordData) => void,
 ) {
   let header = false;
-  let rest = "";
+  let fragments: string[] = [];
   let lines = 0;
   const consume = (line: string) => {
     if (!line.trim()) return;
@@ -112,27 +113,40 @@ async function streamEntries(
   const buffer = Buffer.allocUnsafe(1 << 20);
   let position = 0;
   while (position < size) {
+    signal?.throwIfAborted();
     const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position);
+    signal?.throwIfAborted();
     if (!bytesRead) break;
     position += bytesRead;
-    const parts = (rest + decoder.write(buffer.subarray(0, bytesRead))).split("\n");
-    rest = parts.pop() ?? "";
-    for (const line of parts) consume(line);
-    if ((lines += parts.length) >= YIELD_EVERY) {
-      lines = 0;
-      signal?.throwIfAborted();
-      await new Promise((resume) => setImmediate(resume));
+    // Split only freshly decoded text. A multi-chunk record is joined once,
+    // when its newline arrives, instead of re-scanning the accumulated prefix.
+    const parts = decoder.write(buffer.subarray(0, bytesRead)).split("\n");
+    const tail = parts.pop();
+    for (let line of parts) {
+      if (fragments.length) {
+        fragments.push(line);
+        line = fragments.join("");
+        fragments = [];
+      }
+      consume(line);
+      if (++lines >= YIELD_EVERY) {
+        lines = 0;
+        await new Promise((resume) => setImmediate(resume));
+        signal?.throwIfAborted();
+      }
     }
+    if (tail) fragments.push(tail);
   }
-  rest += decoder.end();
-  if (rest.trim()) consume(rest);
+  const tail = decoder.end();
+  if (tail) fragments.push(tail);
+  if (fragments.length) consume(fragments.join(""));
   if (!header) throw new ParentLookupError("Parent session file is empty.");
 }
 
 /**
  * Resolves the recorded branch from parent links, then matches text only on
- * that branch. Memory stays proportional to entry count, not file size, and
- * only the six newest matching blocks are retained.
+ * that branch. Memory scales with the entry index and largest individual
+ * record, not the combined transcript. Only six matching excerpts are retained.
  */
 async function findMatches(handle: FileHandle, size: number, checkpoint: Checkpoint, query: string, signal?: AbortSignal) {
   const parents = new Map<string, unknown>();

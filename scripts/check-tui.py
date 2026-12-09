@@ -32,7 +32,7 @@ class Stub(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        if self.path != "/v1/chat/completions":
+        if self.path not in ("/v1/chat/completions", "/v1/responses"):
             self.send_error(404)
             return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -41,6 +41,9 @@ class Stub(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if self.path == "/v1/responses":
+            self.responses_turn(request)
+            return
 
         def frame(delta, reason=None):
             data = {
@@ -83,6 +86,17 @@ class Stub(BaseHTTPRequestHandler):
             frame({}, "stop")
         self.wfile.write(b"data: [DONE]\n\n")
 
+    def responses_turn(self, request):
+        item = {"type": "message", "role": "assistant", "id": "msg_stub", "status": "completed",
+                "content": [{"type": "output_text", "text": "Stub Responses turn complete.", "annotations": []}]}
+        response = {"id": "resp_stub", "object": "response", "model": request["model"], "status": "completed",
+                    "output": [item], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+        for data in (
+            {"type": "response.output_item.done", "output_index": 0, "item": item},
+            {"type": "response.completed", "response": response},
+        ):
+            self.wfile.write(f"event: {data['type']}\ndata: {json.dumps(data)}\n\n".encode())
+
 
 def history_request(request):
     return any("<conversation-history>" in str(message.get("content")) for message in request["messages"])
@@ -121,7 +135,7 @@ class Terminal:
 
 
 @contextmanager
-def running_pi(stage, tool_lookup=False, long_draft=False, seed_projection=False):
+def running_pi(stage, tool_lookup=False, long_draft=False, seed_projection=False, api="openai-completions"):
     with ThreadingHTTPServer(("127.0.0.1", 0), Stub) as server, tempfile.TemporaryDirectory() as work:
         server.stage = stage
         server.tool_lookup = tool_lookup
@@ -133,7 +147,7 @@ def running_pi(stage, tool_lookup=False, long_draft=False, seed_projection=False
         sessions.mkdir()
         config = {"providers": {provider: {
             "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
-            "api": "openai-completions", "apiKey": "dummy",
+            "api": api, "apiKey": "dummy",
             "models": [{"id": model, "contextWindow": 200_000 if seed_projection else 4096, "maxTokens": 512}],
         } for provider, model in (("smoke", MODEL), ("draft", DRAFT_MODEL))}}
         (profile / "models.json").write_text(json.dumps(config), encoding="utf-8")
@@ -145,7 +159,7 @@ def running_pi(stage, tool_lookup=False, long_draft=False, seed_projection=False
         ]
         if seed_projection:
             session = subprocess.check_output(
-                ["node", str(ROOT / "scripts/seed-projection-session.mjs"), work, str(sessions)],
+                ["node", str(ROOT / "scripts/seed-projection-session.mjs"), work, str(sessions), api],
                 env=env, text=True, timeout=10,
             ).strip()
             cmd.extend(["--session", session])
@@ -330,6 +344,42 @@ class RestartSmokeTest(unittest.TestCase):
             saved = original.read_bytes()
             self.assertTrue(saved.startswith(before), "all existing JSONL bytes must stay unchanged")
             self.assertNotIn(b"[context projection]", saved)
+
+    def test_responses_projection_preserves_replay_items(self):
+        with running_pi(stage=False, seed_projection=True, api="openai-responses") as (tui, sessions, requests):
+            original = next(sessions.glob("*.jsonl"))
+            before = original.read_bytes()
+
+            def send_and_capture(text):
+                tui.send(f"{text}\r".encode())
+                tui.expect("Stub Responses turn complete.")
+                items = requests[-1]["input"]
+                self.assertIn(text, json.dumps(items[-1]))
+                calls = [item for item in items if item.get("type") == "function_call"
+                         and item.get("call_id") == "call_read_0"]
+                results = [item for item in items if item.get("type") == "function_call_output"
+                           and item.get("call_id") == "call_read_0"]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(results), 1)
+                self.assertEqual(calls[0]["id"], "fc_read_0")
+                reasoning = [item for item in items if item.get("id") == "rs_read_0"]
+                self.assertEqual(len(reasoning), 1)
+                self.assertEqual(reasoning[0]["encrypted_content"], "synthetic-replay-only")
+                return results[0]["output"]
+
+            report = send_and_capture("Inspect Responses replay in report mode.")
+            self.assertIn("PROJECTION_PRIVATE_MIDDLE_0;", json.dumps(report))
+            tui.send(b"/context projection apply\r")
+            tui.expect("Request projection: apply (this session only).")
+            applied = send_and_capture("Inspect Responses replay with projection applied.")
+            self.assertIn("[context projection]", json.dumps(applied))
+            self.assertNotIn("PROJECTION_PRIVATE_MIDDLE_0;", json.dumps(applied))
+            tui.send(b"/context projection off\r")
+            tui.expect("Request projection: off (this session only).")
+            off = send_and_capture("Inspect Responses replay with projection disabled.")
+            self.assertEqual(off, report)
+            self.assertEqual(len(requests), 3)
+            self.assertTrue(original.read_bytes().startswith(before))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 // Adapted from huaxel/pi-context-projection @ 190e0b19d8d36f4b1ab6a9cc0e1375a081e4ebe3.
 // Copyright (c) 2026 Juan Benjumea, MIT (see LICENSE).
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 
 export type ProjectionMode = "off" | "report" | "apply";
 
@@ -36,19 +37,8 @@ export interface ProjectionPolicy {
   preserveResultTools: string[];
   /** Replace stale tool-result screenshots with a text placeholder. */
   elideResultImages: boolean;
-  /**
-   * Whether reasoning blocks may be removed. `auto` decides per wire protocol.
-   *
-   * The evidence is not symmetric with tool output: dropping earlier reasoning
-   * lost 9-23pp of fully correct answers on HotpotQA across four models
-   * (arXiv 2611.10982) and costs 1.7-1.9x more when the server reuses generated
-   * state. On Claude models with preserved thinking, a client-side edit to an
-   * earlier turn can invalidate the thinking blocks of every later turn (400, or
-   * a silent server-side drop). On Gemini, thought signatures are required for
-   * function calling. So `auto` removes reasoning only where the wire protocol
-   * treats it as optional replay data.
-   */
-  reasoning: "auto" | "off" | "drop";
+  /** Keep replay unless a caller has explicitly verified that dropping it is safe. */
+  reasoning: "off" | "drop";
   /**
    * Stop eliding a (tool, target) pair once the agent re-calls it: a re-fetch is
    * how the agent pays for a mask it needed, and repeating one is a signal to
@@ -72,7 +62,7 @@ export interface ProjectionPolicy {
    */
   pressureBypassPercent: number;
   economics: { horizonTurns: number; cacheReadRatio: number; cacheWriteRatio: number };
-  /** Cap on the share of the request one projection step may remove. */
+  /** Cap on the share of the eligible prefix that projection may remove. */
   maxSavingsFraction: number;
   /** Skip projection entirely below this many messages. */
   minMessages: number;
@@ -87,9 +77,12 @@ export const DEFAULT_POLICY: ProjectionPolicy = {
   resultHeadChars: 600,
   resultTailChars: 200,
   preserveArgTools: ["edit", "write", "patch", "apply_patch"],
-  preserveResultTools: ["edit", "write", "patch", "apply_patch", "context_lookup", "context_expand", "context_show_entry", "parent_lookup", "ask_user", "memory_write"],
+  preserveResultTools: [
+    "edit", "write", "patch", "apply_patch", "ask_user", "memory_write",
+    "context_lookup", "context_expand", "context_list_entries", "context_search", "context_show_entry", "parent_lookup",
+  ],
   elideResultImages: true,
-  reasoning: "auto",
+  reasoning: "off",
   refetchBackoff: true,
   gate: true,
   pressureBypassPercent: 65,
@@ -102,7 +95,7 @@ export const DEFAULT_POLICY: ProjectionPolicy = {
 export const ELISION_MARKER = "[context projection]";
 
 /** Stable across calls so that counts do not invalidate the request prefix. */
-export const PROJECTION_NOTICE = `${ELISION_MARKER} Older reasoning, tool arguments, or tool results ` +
+export const PROJECTION_NOTICE = `${ELISION_MARKER} Older tool arguments or tool results ` +
   "may be shortened or omitted in this request, not in the session record. " +
   "Do not infer missing details or repeat an action just to recover its output. " +
   "Use session recovery or a fresh read-only check when exact evidence matters.";
@@ -230,46 +223,32 @@ export interface ProjectionReport extends ProjectionStats {
   /** (tool, target) pairs this projection elided, for re-fetch backoff. */
   elidedKeys: string[];
   skipped: "off" | "too-small" | "gated" | null;
-  /** Present in report/off modes: what an unlimited projection would free. */
+  /** Potential savings at the candidate horizon before applying the cap. */
   uncappedFreed: number;
+  /** Effective horizon cut used when projecting (0 when skipped). */
+  appliedCut: number;
 }
 
-/**
- * Wire protocols where earlier reasoning is optional replay data rather than
- * required state, with the reason:
- *
- * - `openai-completions`: `reasoning_content` from previous turns is not part of
- *   the conversation contract (DeepSeek's own guidance is not to send it back);
- *   local OpenAI-compatible servers ignore it.
- * - `openai-responses` / `-codex-` / `azure-`: reasoning items are optional input
- *   items; omitting an older one only drops that chain of thought.
- *
- * Everything else keeps its reasoning: `anthropic-messages` binds a thinking
- * block to the prefix that preceded it (edit an earlier turn and every later
- * signature fails the check), `google-*` requires thought signatures to carry
- * function calls, and `mistral-`/`bedrock-` have no documented rule.
- */
-export const DROPPABLE_REASONING_APIS: readonly string[] = [
+/** Request formats where tool output projection is supported. */
+export const PROJECTABLE_APIS: readonly string[] = [
   "openai-completions",
   "openai-responses",
   "openai-codex-responses",
   "azure-openai-responses",
 ];
 
-/** Effective reasoning rule for one request. */
-export function resolveReasoningMode(
-  policyReasoning: ProjectionPolicy["reasoning"],
-  api: string | undefined,
-): "drop" | "off" {
-  if (policyReasoning === "off" || policyReasoning === "drop") return policyReasoning;
-  return api !== undefined && DROPPABLE_REASONING_APIS.includes(api) ? "drop" : "off";
-}
-
 /** Identity of a tool call target, used for elision and re-fetch backoff. */
-export function toolKey(name: string, args: Record<string, unknown> | undefined): string {
-  if (!args) return `${name}|`;
-  const target = args.path ?? args.file_path ?? args.url ?? args.command ?? args.query ?? args.pattern;
-  return `${name}|${typeof target === "string" ? target.slice(0, 200) : ""}`;
+export function toolKey(name: string, args: Record<string, unknown> | undefined): string | undefined {
+  if (!name || !args) return undefined;
+  for (const field of ["path", "file_path", "url", "command", "query", "pattern"]) {
+    const target = args[field];
+    if (typeof target !== "string" || !target.length) continue;
+    if (target.length <= 200) return JSON.stringify([name, field, target]);
+    // A separate tuple shape distinguishes a hashed long value from a short
+    // literal. Hash JS code units so even unpaired surrogates stay distinct.
+    return JSON.stringify([name, field, "sha256", createHash("sha256").update(target, "utf16le").digest("hex")]);
+  }
+  return undefined;
 }
 
 /**
@@ -314,13 +293,13 @@ export function truncateArgs(value: unknown, maxChars: number): { value: unknown
   }
   if (value && typeof value === "object") {
     let changed = false;
-    const next: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    const entries = Object.entries(value).map(([key, item]) => {
       const result = truncateArgs(item, maxChars);
       changed ||= result.changed;
-      next[key] = result.value;
-    }
-    return { value: changed ? next : value, changed };
+      return [key, result.value] as const;
+    });
+    // Define own data properties instead of invoking setters on the prototype.
+    return { value: changed ? Object.fromEntries(entries) : value, changed };
   }
   return { value, changed: false };
 }
@@ -340,19 +319,28 @@ export function elideResult(
   toolName: string,
   callArgs: Record<string, unknown> | undefined,
   policy: ProjectionPolicy,
-): string | null {
+  maxRemovedChars: number,
+): { text: string; uncappedText: string } | null {
   const head = Math.max(0, policy.resultHeadChars);
   const tail = Math.max(0, policy.resultTailChars);
   if (text.length <= head + tail || text.includes(ELISION_MARKER)) return null;
   const lines = text.split("\n").length;
   const restored = `original result of \`${toolName}${describeTarget(callArgs)}\` remains in the session`;
-  return [
-    text.slice(0, head),
-    `${ELISION_MARKER} ${lines} lines / ${text.length} chars elided mid-result; ${restored}.`,
-    tail > 0 ? text.slice(-tail) : "",
-  ]
-    .filter((part) => part.length > 0)
-    .join("\n");
+  const notice = `${ELISION_MARKER} middle shortened (original: ${lines} lines / ${text.length} chars); ${restored}.`;
+  const lowSurrogateAt = (index: number) => {
+    const code = text.charCodeAt(index);
+    return code >= 0xdc00 && code <= 0xdfff;
+  };
+  const tailStart = text.length - tail;
+  const suffix = text.slice(tailStart - Number(lowSurrogateAt(tailStart)));
+  const render = (end: number) => [text.slice(0, end + Number(lowSurrogateAt(end))), notice, suffix]
+    .filter((part) => part.length > 0).join("\n");
+  const uncappedText = render(head);
+  // Keep more of the prefix if the full shortening would exceed the budget.
+  // Base the additional prefix on rendered length, including the marker.
+  const extra = Math.max(0, text.length - uncappedText.length - maxRemovedChars);
+  const shortened = !extra ? uncappedText : maxRemovedChars > 0 ? render(head + Number(lowSurrogateAt(head)) + extra) : text;
+  return { text: shortened, uncappedText };
 }
 
 export interface ProjectedContext {
@@ -365,27 +353,32 @@ export function projectMessages(
   input: readonly AnyMessage[],
   policy: ProjectionPolicy = DEFAULT_POLICY,
   disabled: ReadonlySet<string> = new Set(),
+  previousCut = 0,
 ): ProjectedContext {
   const byKind: Record<string, { before: number; after: number }> = {};
+  const messageTokens: number[] = [];
   let total = 0;
   for (const message of input) {
     const blocks = blocksOf(message);
+    let msgTotal = 0;
     if (blocks.length === 0) {
       const tokens = estimateTokens(message.content);
       byKind.other = byKind.other ?? { before: 0, after: 0 };
       byKind.other.before += tokens;
       byKind.other.after += tokens;
-      total += tokens;
-      continue;
+      msgTotal += tokens;
+    } else {
+      for (const block of blocks) {
+        const kind = kindOf(message, block);
+        const tokens = blockTokens(message, block);
+        byKind[kind] = byKind[kind] ?? { before: 0, after: 0 };
+        byKind[kind].before += tokens;
+        byKind[kind].after += tokens;
+        msgTotal += tokens;
+      }
     }
-    for (const block of blocks) {
-      const kind = kindOf(message, block);
-      const tokens = blockTokens(message, block);
-      byKind[kind] = byKind[kind] ?? { before: 0, after: 0 };
-      byKind[kind].before += tokens;
-      byKind[kind].after += tokens;
-      total += tokens;
-    }
+    messageTokens.push(msgTotal);
+    total += msgTotal;
   }
 
   const report: ProjectionReport = {
@@ -403,6 +396,7 @@ export function projectMessages(
     elidedKeys: [],
     skipped: null,
     uncappedFreed: 0,
+    appliedCut: 0,
   };
   if (policy.mode === "off") {
     report.skipped = "off";
@@ -429,23 +423,35 @@ export function projectMessages(
     }
   }
 
-  const dry = degrade(input, policy, cut, callArgs, Number.POSITIVE_INFINITY, disabled);
-  report.uncappedFreed = dry.freed;
-  const stable = Math.max(0, total - dry.freed);
-  const gated = policy.gate && !shouldAdvance(dry.freed, stable, policy.economics);
-  if (gated) {
-    report.skipped = "gated";
-    return { messages: input as AnyMessage[], report };
+  const floorCut = Math.max(0, Math.min(previousCut, cut));
+  const atCut = (boundary: number) => {
+    // Use only eligible prefix tokens so tail growth does not change the cap.
+    let prefixTokens = 0;
+    for (let index = 0; index < boundary; index += 1) prefixTokens += messageTokens[index];
+    return degrade(input, policy, boundary, callArgs, policy.maxSavingsFraction * prefixTokens, disabled);
+  };
+  let effectiveCut = cut;
+  let applied = atCut(cut);
+  report.uncappedFreed = applied.uncappedFreed;
+  if (policy.gate && cut > floorCut) {
+    const previous = floorCut > 0 ? atCut(floorCut) : undefined;
+    const noticeTokens = estimateTokens(PROJECTION_NOTICE);
+    const net = Math.max(0, applied.freed - noticeTokens);
+    const previousNet = Math.max(0, (previous?.freed ?? 0) - noticeTokens);
+    if (!shouldAdvance(net - previousNet, total - net, policy.economics)) {
+      if (!previous) {
+        report.skipped = "gated";
+        return { messages: input as AnyMessage[], report };
+      }
+      effectiveCut = floorCut;
+      applied = previous;
+    }
   }
-
-  const applied =
-    dry.freed <= policy.maxSavingsFraction * total
-      ? dry
-      : degrade(input, policy, cut, callArgs, policy.maxSavingsFraction * total, disabled);
 
   Object.assign(report, applied.stats);
   report.elidedKeys = applied.elidedKeys;
   report.changed = applied.changed;
+  report.appliedCut = applied.changed ? effectiveCut : floorCut;
   report.tokensAfter = total - applied.freed;
   report.savedTokens = report.tokensBefore - report.tokensAfter;
   report.savedFraction = total > 0 ? applied.freed / total : 0;
@@ -462,6 +468,7 @@ interface DegradeResult {
   messages: AnyMessage[];
   changed: boolean;
   freed: number;
+  uncappedFreed: number;
   freedByKind: Record<string, number>;
   stats: ProjectionStats;
   elidedKeys: string[];
@@ -479,27 +486,31 @@ function degrade(
   const stats: ProjectionStats = { reasoningDropped: 0, imagesElided: 0, argsTruncated: 0, resultsElided: 0 };
   const freedByKind: Record<string, number> = {};
   const elidedKeys: string[] = [];
+  const backedOff = (key: string | undefined) => policy.refetchBackoff && key !== undefined && disabled.has(key);
+  const remember = (key: string | undefined) => { if (key !== undefined) elidedKeys.push(key); };
   const out: AnyMessage[] = [];
   let freed = 0;
+  let uncappedFreed = 0;
   let changed = false;
 
-  const charge = (kind: string, before: number, after: number): number => {
+  const charge = (kind: string, before: number, after: number, uncappedAfter = after): number => {
+    uncappedFreed += Math.max(0, before - uncappedAfter);
     const gain = before - after;
-    if (gain <= 0) return 0;
-    if (freed + gain > budget) return 0;
+    if (gain <= 0 || freed + gain > budget) return 0;
     freed += gain;
     freedByKind[kind] = (freedByKind[kind] ?? 0) + gain;
     return gain;
   };
 
-  const total = input.length;
+  // Quantize argument truncation to the batch cut so consecutive requests in
+  // the same batch keep a byte-identical prefix.
+  const argsCut = Math.max(0, cut - policy.argsExtraMessages);
   for (let index = 0; index < input.length; index += 1) {
     const message = input[index];
     if (index >= cut) {
       out.push(message);
       continue;
     }
-    const age = total - 1 - index;
     const blocks = blocksOf(message);
     if (blocks.length === 0) {
       out.push(message);
@@ -523,10 +534,11 @@ function degrade(
       }
 
       // Arguments record what was run, so they age out later than observations.
-      if (kind === "toolArgs" && age >= policy.preserveMessages + policy.argsExtraMessages) {
+      if (kind === "toolArgs" && index < argsCut) {
         const name = typeof block.name === "string" ? block.name : "";
         const args = (block.arguments ?? {}) as Record<string, unknown>;
-        const skip = policy.preserveArgTools.includes(name) || (policy.refetchBackoff && disabled.has(toolKey(name, args)));
+        const key = toolKey(name, args);
+        const skip = policy.preserveArgTools.includes(name) || backedOff(key);
         if (!skip) {
           const before = blockTokens(message, block);
           const truncated = truncateArgs(args, policy.argsMaxStringChars);
@@ -534,7 +546,7 @@ function degrade(
             const candidate = { ...block, arguments: truncated.value };
             if (charge("toolArgs", before, estimateTokens(candidate)) > 0) {
               stats.argsTruncated += 1;
-              elidedKeys.push(toolKey(name, args));
+              remember(key);
               messageChanged = true;
               nextBlocks.push(candidate);
               continue;
@@ -545,17 +557,20 @@ function degrade(
 
       if (kind === "toolOutput") {
         const name = typeof message.toolName === "string" ? message.toolName : "";
-        const key = toolKey(name, callArgs.get(message.toolCallId as string));
+        const args = callArgs.get(message.toolCallId as string);
+        const key = toolKey(name, args);
         const text = typeof block.text === "string" ? block.text : null;
-        const skip = policy.preserveResultTools.includes(name) || (policy.refetchBackoff && disabled.has(key));
+        const skip = policy.preserveResultTools.includes(name) || backedOff(key);
         if (text !== null && !skip) {
-          const elided = elideResult(text, name, callArgs.get(message.toolCallId as string), policy);
+          // chars/4 is the same estimate used by blockTokens and estimateTokens.
+          const elided = elideResult(text, name, args, policy, 4 * Math.floor(budget - freed));
           if (elided !== null) {
             const before = blockTokens(message, block);
-            const candidate = { ...block, text: elided };
-            if (charge("toolOutput", before, estimateTokens(candidate)) > 0) {
+            const candidate = { ...block, text: elided.text };
+            const uncappedAfter = estimateTokens({ ...block, text: elided.uncappedText });
+            if (charge("toolOutput", before, estimateTokens(candidate), uncappedAfter) > 0) {
               stats.resultsElided += 1;
-              elidedKeys.push(key);
+              remember(key);
               messageChanged = true;
               nextBlocks.push(candidate);
               continue;
@@ -569,7 +584,7 @@ function degrade(
       if (kind === "image" && policy.elideResultImages && message.role === "toolResult") {
         const name = typeof message.toolName === "string" ? message.toolName : "";
         const key = toolKey(name, callArgs.get(message.toolCallId as string));
-        if (policy.preserveResultTools.includes(name) || (policy.refetchBackoff && disabled.has(key))) {
+        if (policy.preserveResultTools.includes(name) || backedOff(key)) {
           nextBlocks.push(block);
           continue;
         }
@@ -581,7 +596,7 @@ function degrade(
         };
         if (charge("image", before, estimateTokens(candidate)) > 0) {
           stats.imagesElided += 1;
-          elidedKeys.push(key);
+          remember(key);
           messageChanged = true;
           nextBlocks.push(candidate);
           continue;
@@ -595,5 +610,5 @@ function degrade(
     out.push(messageChanged ? { ...message, content: nextBlocks } : message);
   }
 
-  return { messages: out, changed, freed, freedByKind, stats, elidedKeys };
+  return { messages: out, changed, freed, uncappedFreed, freedByKind, stats, elidedKeys };
 }

@@ -533,6 +533,53 @@ test("inspector reports whether the retained history would fit a handoff", async
   noModel.ctx.model = undefined;
   await noModel.inspect();
   assert.match(noModel.reviews.at(-1), /no active model/);
+  // Tiny context window where budget > 0 but <= Buffer.byteLength(HISTORY_OMITTED):
+  // /context must agree with /restart that the window is too small.
+  const tiny = await fixture();
+  tiny.ctx.getContextUsage = usage;
+  tiny.ctx.model = { provider: "stub", id: "tiny", contextWindow: 630, maxTokens: 100 };
+  tiny.user("Short request");
+  await tiny.inspect();
+  assert.match(tiny.reviews.at(-1), /too small for a textual handoff/);
+  await tiny.restart();
+  assert.match(tiny.notifications.at(-1)[0], /context window is too small/);
+});
+
+test("generated handoff and readiness honor the latest revision of the active checkpoint", async () => {
+  const f = await fixture();
+  f.ctx.getContextUsage = () => undefined;
+  const kept = f.user("Retained tail");
+  const sm = f.ctx.sessionManager;
+  const checkpoint = sm.appendCompaction("Pruned marker " + "x".repeat(20_000), kept, 8_000, { kind: "mech-compact" });
+  const revise = (compactionId, summary, fidelity) =>
+    sm.appendCustomEntry("transparent-compact:filter-revision", { compactionId, summary, fidelity });
+  revise(checkpoint, "Superseded revision marker");
+  revise(checkpoint, "Current checkpoint marker", { archived: "full" });
+  revise("unrelated", "Unrelated revision marker");
+
+  await f.inspect();
+  assert.match(f.reviews.at(-1), /fit entirely/);
+  assert.match(f.reviews.at(-1), /not expanded in the textual handoff/);
+  await f.restart();
+  assert.match(f.confirmations[0][1], /not expanded in the textual handoff/);
+  const request = f.requests.at(-1)[1].messages[0].content[0].text;
+  assert.match(request, /Current checkpoint marker/);
+  assert.match(request, /Retained tail/);
+  assert.doesNotMatch(request, /Pruned marker|Superseded revision marker|Unrelated revision marker/);
+  assert.match(sm.getEntry(checkpoint).summary, /^Pruned marker/, "the archived checkpoint is unchanged");
+});
+
+test("an unreadable filter revision omits the checkpoint rather than sending old text", async () => {
+  const f = await fixture();
+  const kept = f.user("Retained tail");
+  const sm = f.ctx.sessionManager;
+  const checkpoint = sm.appendCompaction("Pruned marker", kept, 1_000, { kind: "mech-compact" });
+  sm.appendCustomEntry("transparent-compact:filter-revision", { compactionId: checkpoint });
+  await f.restart();
+  assert.match(f.confirmations[0][1], /revised checkpoint could not be read/);
+  const request = f.requests.at(-1)[1].messages[0].content[0].text;
+  assert.match(request, /Retained tail/);
+  assert.doesNotMatch(request, /Pruned marker/);
 });
 
 test("inspector readiness matches the history the handoff actually sends", async () => {

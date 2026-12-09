@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-  blocksOf, DEFAULT_POLICY, DROPPABLE_REASONING_APIS, estimateTokens, horizonCut,
-  projectMessages, PROJECTION_NOTICE, resolveReasoningMode, toolKey,
+  DEFAULT_POLICY, PROJECTABLE_APIS, estimateTokens,
+  projectMessages, PROJECTION_NOTICE, toolKey,
   type ProjectionMode, type ProjectionReport,
 } from "./projection-policy.ts";
 
@@ -26,21 +26,25 @@ export default function projection(pi: ExtensionAPI) {
   let mode: ProjectionMode = "report";
   let last: { report: ProjectionReport; applied: boolean; netSavings: number } | undefined;
   let blocked: string | undefined;
+  let appliedCut = 0;
   const elided = new Set<string>();
-  let refetched = new Set<string>();
+  const refetched = new Set<string>();
+  const seenCalls = new Set<string>();
   function clearReport() {
     last = undefined;
     blocked = undefined;
   }
   function resetHistory() {
     clearReport();
+    appliedCut = 0;
     elided.clear();
     refetched.clear();
+    seenCalls.clear();
   }
   pi.on("session_start", () => { mode = "report"; resetHistory(); });
   pi.on("session_tree", resetHistory);
   pi.on("session_compact", resetHistory);
-  pi.on("model_select", clearReport);
+  pi.on("model_select", resetHistory);
 
   function inspect(): string[] {
     const heading = `Request projection: ${mode === "report" ? "report only" : mode}.`;
@@ -73,7 +77,7 @@ export default function projection(pi: ExtensionAPI) {
     const api = ctx.model?.api;
     // Conservative initial allowlist: retaining thinking blocks alone does
     // not make rewriting their preceding context safe on signed protocols.
-    if (api === undefined || !DROPPABLE_REASONING_APIS.includes(api)) {
+    if (api === undefined || !PROJECTABLE_APIS.includes(api)) {
       blocked = "no supported request format";
       return;
     }
@@ -87,26 +91,34 @@ export default function projection(pi: ExtensionAPI) {
     }
     const usage = ctx.getContextUsage();
     const policy = {
-      ...DEFAULT_POLICY, mode, reasoning: resolveReasoningMode(DEFAULT_POLICY.reasoning, api),
+      ...DEFAULT_POLICY, mode,
       gate: !(typeof usage?.percent === "number" && usage.percent >= DEFAULT_POLICY.pressureBypassPercent),
     };
     const conversation = messages.filter((message) => message.role !== "system");
-    const backoff = new Set(refetched);
-    for (const message of conversation.slice(horizonCut(conversation.length, policy))) {
-      for (const block of blocksOf(message as unknown as Parameters<typeof blocksOf>[0])) {
-        if (block.type !== "toolCall" || typeof block.name !== "string") continue;
-        const key = toolKey(block.name, block.arguments as Record<string, unknown> | undefined);
-        if (elided.has(key)) backoff.add(key);
+    // A repeat already present in an earlier request cannot be a reaction to
+    // elision. Observe IDs before recording this request's newly elided keys.
+    if (mode === "apply") {
+      for (const message of conversation) {
+        if (message.role !== "assistant") continue;
+        for (const block of message.content) {
+          if (block.type !== "toolCall" || seenCalls.has(block.id)) continue;
+          seenCalls.add(block.id);
+          const key = toolKey(block.name, block.arguments);
+          if (key !== undefined && elided.has(key)) refetched.add(key);
+        }
       }
     }
-    if (mode === "apply") refetched = backoff;
     const { messages: projected, report } = projectMessages(
-      conversation as unknown as Parameters<typeof projectMessages>[0], policy, backoff,
+      conversation as unknown as Parameters<typeof projectMessages>[0],
+      policy,
+      refetched,
+      appliedCut,
     );
     const netSavings = Math.max(0, report.savedTokens - estimateTokens(PROJECTION_NOTICE));
     const applied = mode === "apply" && report.changed && netSavings > 0;
     last = { report, applied, netSavings };
     if (!applied) return;
+    appliedCut = Math.max(appliedCut, report.appliedCut);
     for (const key of report.elidedKeys) elided.add(key);
     let next = 0;
     const output = messages.map((message, index) => {
@@ -122,7 +134,7 @@ export default function projection(pi: ExtensionAPI) {
   return {
     inspect,
     setMode(next: ProjectionMode) {
-      if (mode !== next) { mode = next; clearReport(); }
+      if (mode !== next) { mode = next; resetHistory(); }
     },
   };
 }

@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  DEFAULT_POLICY, DROPPABLE_REASONING_APIS, ELISION_MARKER, estimateTokens,
-  horizonCut, imageTokens, projectMessages, resolveReasoningMode, shouldAdvance,
+  DEFAULT_POLICY, ELISION_MARKER, estimateTokens,
+  horizonCut, imageTokens, projectMessages, shouldAdvance,
   toolKey, truncateArgs, turnIndexByMessage,
 } from "../projection-policy.ts";
 
@@ -111,7 +111,7 @@ test("user and assistant text are never rewritten", () => {
 });
 
 test("reasoning is kept unless the policy opts in", () => {
-  const { messages: out, report } = projectMessages(conversation(8), { ...apply, reasoning: "off" });
+  const { messages: out, report } = projectMessages(conversation(8), { ...apply, reasoning: DEFAULT_POLICY.reasoning });
   assert.equal(report.reasoningDropped, 0);
   assert.ok(blocks(out[1]).some((block) => block.type === "thinking"));
 });
@@ -158,6 +158,19 @@ test("ask_user and memory_write results are never elided", () => {
   assert.ok(!blocks(out[5])[0].text.includes(ELISION_MARKER));
 });
 
+test("direct lookup results are kept verbatim outside the recent horizon", () => {
+  const messages = conversation(8);
+  const names = ["context_list_entries", "context_search", "context_show_entry"];
+  for (const [index, name] of names.entries()) messages[index * 3 + 2].toolName = name;
+  const { messages: out, report } = projectMessages(messages, apply);
+  assert.ok(report.resultsElided > 0, "ordinary old results still get elided");
+  for (const [index, name] of names.entries()) {
+    const result = index * 3 + 2;
+    assert.ok(result < horizonCut(messages.length, apply));
+    assert.equal(out[result], messages[result], `${name} output stays intact`);
+  }
+});
+
 test("input messages are never mutated", () => {
   const messages = conversation(8);
   const snapshot = JSON.stringify(messages);
@@ -172,6 +185,17 @@ test("projection is idempotent", () => {
   assert.equal(totalChars(once.messages), totalChars(twice.messages));
 });
 
+test("truncateArgs preserves every own JSON key when rebuilding nested arguments", () => {
+  const args = { options: { ["__proto__"]: { label: "keep" }, body: big(1_200) } };
+  const { value, changed } = truncateArgs(args, 400);
+  assert.equal(changed, true);
+  assert.deepEqual(Object.keys(value.options), ["__proto__", "body"]);
+  assert.equal(Object.getPrototypeOf(value.options), Object.prototype);
+  assert.deepEqual(JSON.parse(JSON.stringify(value)).options["__proto__"], { label: "keep" });
+  assert.match(value.options.body, /context projection/);
+  assert.equal(args.options.body.length, 1_200);
+});
+
 test("truncateArgs leaves an existing marker alone", () => {
   assert.equal(truncateArgs(`${big(900)}… ${ELISION_MARKER}`, 400).changed, false);
 });
@@ -184,6 +208,66 @@ test("savings respect the per-request cap", () => {
   assert.ok(capped.report.savedFraction <= 0.1001, `cap breached: ${capped.report.savedFraction}`);
   const uncapped = projectMessages(messages, apply);
   assert.ok(uncapped.report.savedFraction > capped.report.savedFraction);
+});
+
+test("a dominant old text result is shortened within the cap under window pressure", () => {
+  const result = { role: "toolResult", toolName: "read", content: [{ type: "text", text: `HEAD${big(200_000)}TAIL` }] };
+  const user = (content) => ({ role: "user", content });
+  const head = [result, ...Array.from({ length: 23 }, () => user("hi"))];
+  const input = [...head, ...Array.from({ length: 24 }, () => user(big(17_000)))];
+  const policy = { ...DEFAULT_POLICY, mode: "apply", gate: false };
+  const { messages, report } = projectMessages(input, policy);
+  assert.equal(report.resultsElided, 1);
+  assert.ok(report.savedTokens > 10_000);
+  const eligibleTokens = projectMessages(head, policy).report.tokensBefore;
+  assert.ok(report.savedTokens <= Math.floor(eligibleTokens * policy.maxSavingsFraction));
+  assert.match(messages[0].content[0].text, /^HEAD[\s\S]+context projection[\s\S]+TAIL$/);
+  assert.deepEqual(messages.slice(24), input.slice(24));
+  assert.deepEqual(projectMessages([...input, user("another tail message")], policy).messages[0], messages[0]);
+});
+
+test("text-result projection respects the prefix cap and preserves Unicode across boundary cases", () => {
+  const user = (content) => ({ role: "user", content });
+  const result = (text) => ({ role: "toolResult", toolName: "read", content: [{ type: "text", text }] });
+  const recent = [user("one"), user("two"), user("three")];
+  let partialCases = 0;
+  for (const fragment of ["abc", "🦋", "café\n文🦋"]) {
+    for (const keep of [0, 1, 2, 5]) {
+      for (const fraction of [0, 0.015, 0.35, 1]) {
+        const label = JSON.stringify({ fragment, keep, fraction });
+        const original = [result(fragment.repeat(701)), user("checkpoint"), result(fragment.repeat(173)), user("next")];
+        const input = [...original, ...recent];
+        const policy = { ...DEFAULT_POLICY, mode: "apply", gate: false, preserveMessages: 3,
+          batchMessages: 4, minMessages: 0, resultHeadChars: keep, resultTailChars: keep,
+          maxSavingsFraction: fraction };
+        const output = projectMessages(input, policy);
+        assert.equal(horizonCut(input.length, policy), 4, label);
+        const tokens = (messages) => messages.reduce((total, message) => total + estimateTokens(
+          message.role === "toolResult" ? message.content[0] : message.content), 0);
+        const cap = Math.floor(tokens(original) * fraction);
+        const saved = tokens(original) - tokens(output.messages.slice(0, 4));
+        assert.equal(output.report.savedTokens, saved, label);
+        assert.ok(saved >= 0 && saved <= cap, label);
+        assert.deepEqual(output.messages.slice(4), recent, label);
+        const extended = projectMessages([...input, user("four")], policy);
+        assert.deepEqual(extended.messages.slice(0, 4), output.messages.slice(0, 4), label);
+        if (saved > 0 && saved < output.report.uncappedFreed) partialCases++;
+        for (const index of [0, 2]) {
+          const before = original[index].content[0].text;
+          const after = output.messages[index].content[0].text;
+          assert.ok(after.isWellFormed(), label);
+          if (before === after) continue;
+          const lines = after.split("\n");
+          const marker = lines.findIndex((line) => line.startsWith(ELISION_MARKER));
+          assert.notEqual(marker, -1, label);
+          assert.ok(before.startsWith(lines.slice(0, marker).join("\n")), label);
+          assert.ok(before.endsWith(lines.slice(marker + 1).join("\n")), label);
+          assert.ok(after.length < before.length, label);
+        }
+      }
+    }
+  }
+  assert.ok(partialCases >= 12, "the matrix must exercise partial shortening, not just no-op and full cases");
 });
 
 test("shouldAdvance compares reads saved against one rewrite", () => {
@@ -208,6 +292,32 @@ test("the horizon does not advance without an economic reason", () => {
   assert.equal(patient.report.changed, true);
 });
 
+test("the cache gate does not count savings the cap prevents", () => {
+  const messages = conversation(20);
+  const policy = { ...apply, maxSavingsFraction: 0.1 };
+  const withoutGate = projectMessages(messages, policy);
+  assert.ok(withoutGate.report.savedTokens > 0);
+  assert.ok(shouldAdvance(withoutGate.report.uncappedFreed, withoutGate.report.tokensBefore - withoutGate.report.uncappedFreed, policy.economics));
+  const gated = projectMessages(messages, { ...policy, gate: true });
+  assert.equal(gated.report.skipped, "gated");
+  assert.equal(gated.messages, messages);
+});
+
+test("an advancing batch does not get credit for already-applied savings", () => {
+  const policy = { ...DEFAULT_POLICY, mode: "apply" };
+  const result = () => ({ role: "toolResult", toolName: "bash", content: [{ type: "text", text: big(4000) }] });
+  const user = () => ({ role: "user", content: [{ type: "text", text: "continue" }] });
+  const base = [...Array.from({ length: 24 }, result), ...Array.from({ length: 24 }, user)];
+  const first = projectMessages(base, policy);
+  assert.equal(first.report.appliedCut, 24);
+  const grown = [...base, ...Array.from({ length: 24 }, user)];
+  assert.equal(horizonCut(grown.length, policy), 48);
+  const second = projectMessages(grown, policy, new Set(), first.report.appliedCut);
+  assert.equal(second.report.appliedCut, 24);
+  assert.equal(second.report.savedTokens, first.report.savedTokens);
+  assert.deepEqual(second.messages.slice(0, 24), first.messages.slice(0, 24));
+});
+
 // ── re-fetch backoff ──────────────────────────────────────────────────────
 
 test("a re-fetched target stops being elided", () => {
@@ -220,10 +330,28 @@ test("a re-fetched target stops being elided", () => {
   assert.equal(second.report.argsTruncated, 0);
 });
 
-test("toolKey identifies a target by tool and path or command", () => {
-  assert.equal(toolKey("read", { path: "/a.ts" }), "read|/a.ts");
-  assert.equal(toolKey("bash", { command: "ls" }), "bash|ls");
-  assert.equal(toolKey("bash", undefined), "bash|");
+test("refetch keys distinguish full targets and omit calls with no identifiable target", () => {
+  const prefix = "echo " + big(900);
+  const args = { command: `${prefix} first` };
+  const key = toolKey("bash", args);
+  assert.ok(key);
+  assert.equal(toolKey("bash", { ...args, reasoning: "different description" }), key);
+  assert.notEqual(toolKey("bash", { command: `${prefix} second` }), key);
+  assert.notEqual(toolKey("other", args), key);
+  assert.notEqual(toolKey("bash", { query: args.command }), key);
+  assert.ok(key.length < 120, "retaining the identity does not retain the full command");
+  assert.equal(toolKey("bash", undefined), undefined);
+  assert.equal(toolKey("bash", { command: "" }), undefined);
+});
+
+test("targetless results can be shortened without creating a refetch key", () => {
+  const messages = conversation(8);
+  for (const message of messages) {
+    for (const block of blocks(message)) if (block.type === "toolCall") block.arguments = { reasoning: "no target" };
+  }
+  const { report } = projectMessages(messages, apply);
+  assert.ok(report.resultsElided > 0);
+  assert.deepEqual(report.elidedKeys, []);
 });
 
 // ── images ────────────────────────────────────────────────────────────────
@@ -256,16 +384,38 @@ test("stale tool-result screenshots are elided, attached images are not", () => 
   assert.ok(blocks(out[1]).some((block) => block.type === "image"));
 });
 
-// ── reasoning policy by wire protocol ─────────────────────────────────────
-
-test("reasoning auto-follows the wire protocol", () => {
-  assert.equal(resolveReasoningMode("auto", "openai-codex-responses"), "drop");
-  assert.equal(resolveReasoningMode("auto", "openai-completions"), "drop");
-  assert.equal(resolveReasoningMode("auto", "anthropic-messages"), "off");
-  assert.equal(resolveReasoningMode("auto", "google-generative-ai"), "off");
-  assert.equal(resolveReasoningMode("auto", undefined), "off");
-  assert.equal(resolveReasoningMode("off", "openai-completions"), "off");
-  assert.equal(resolveReasoningMode("drop", "anthropic-messages"), "drop");
-  assert.ok(!DROPPABLE_REASONING_APIS.includes("anthropic-messages"));
+test("prefix stays byte-identical within a batch for toolArgs and maxSavingsFraction", () => {
+  const policy = { ...DEFAULT_POLICY, mode: "apply", reasoning: "drop" };
+  const base = Array.from({ length: 24 }, (_, i) => (
+    i === 12
+      ? { role: "assistant", content: [{ type: "toolCall", id: "c12", name: "bash", arguments: { command: big(1200) } }] }
+      : { role: "toolResult", toolCallId: `c${i}`, toolName: "bash", content: [{ type: "text", text: big(4000, "a") }] }
+  ));
+  const tail24 = Array.from({ length: 24 }, (_, i) => ({ role: "user", content: [{ type: "text", text: `u${i}` }] }));
+  const m48 = [...base, ...tail24];
+  const m49 = [...m48, { role: "user", content: [{ type: "text", text: big(8000, "w") }] }];
+  assert.equal(horizonCut(m48.length, policy), 24);
+  assert.equal(horizonCut(m49.length, policy), 24);
+  const r48 = projectMessages(m48, policy);
+  const r49 = projectMessages(m49, policy, new Set(), r48.report.appliedCut);
+  assert.equal(r48.report.changed, true);
+  assert.equal(r49.report.changed, true);
+  assert.equal(JSON.stringify(r48.messages.slice(0, 24)), JSON.stringify(r49.messages.slice(0, 24)));
 });
 
+test("an already-applied cut is preserved instead of reverting when tail growth fails the gate", () => {
+  const policy = { ...DEFAULT_POLICY, mode: "apply", reasoning: "drop" };
+  const m48 = [
+    ...Array.from({ length: 24 }, (_, i) => ({ role: "toolResult", toolCallId: `g${i}`, toolName: "bash", content: [{ type: "text", text: big(2500, "b") }] })),
+    ...Array.from({ length: 24 }, () => ({ role: "user", content: [{ type: "text", text: big(250, "t") }] })),
+  ];
+  const m49 = [...m48, { role: "user", content: [{ type: "text", text: big(40_000, "z") }] }];
+  const first = projectMessages(m48, policy);
+  assert.equal(first.report.changed, true);
+  assert.equal(first.report.appliedCut, 24);
+  assert.equal(projectMessages(m49, policy).report.skipped, "gated", "a fresh projection would now fail the gate");
+  const second = projectMessages(m49, policy, new Set(), first.report.appliedCut);
+  assert.equal(second.report.skipped, null);
+  assert.equal(second.report.changed, true);
+  assert.equal(JSON.stringify(first.messages.slice(0, 24)), JSON.stringify(second.messages.slice(0, 24)));
+});
