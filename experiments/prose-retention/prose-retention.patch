@@ -1,0 +1,59 @@
+--- a/extensions/index.ts
++++ b/extensions/index.ts
+@@ -53,6 +53,7 @@
+ import { CHECKPOINT_EXPLANATION, RECOVERY_HISTORY_NOTE, FIDELITY_EXPLANATION, fidelityMessages, fidelitySpans, locateSlots, expandCheckpoint, frameCheckpoint,
+   messageTokens, previewMessages, checkCheckpointBudget, checkContextBudget, isExpandedCheckpoint, checkpointContextMessages, retainedTailMessages, estimateContext } from "./lib/turn-context.js";
+ import type { ContextEstimate, NoticeTokens, TurnFidelities, TurnSelection, TurnSlot } from "./lib/turn-context.js";
++import { retainPinnedProse } from "./lib/prose-retention.js";
+
+ // ============================================================================
+ // Configuration
+@@ -959,7 +960,9 @@
+     }
+     return rows;
+   });
+-  const capped = capSpans(allSpans, maxChars === undefined ? undefined : Math.max(500, maxChars - overhead), dictionaryCost, guidance,
++  const lineBudget = maxChars === undefined ? undefined : Math.max(500, maxChars - overhead);
++  const cappedSpans = lineBudget === undefined ? allSpans : retainPinnedProse(allSpans, opts.branchEntries, lineBudget, dictionaryCost(allLocationIds));
++  const capped = capSpans(cappedSpans, lineBudget, dictionaryCost, guidance,
+     opts.expansionTargets && ((span, index, text, calls) => {
+       for (const anchor of anchors[span].get(index) ?? []) {
+         if (anchor.source.kind === "prose" && text === allSpans[span].lines[index]) continue;
+--- /dev/null
++++ b/extensions/lib/prose-retention.ts
+@@ -0,0 +1,35 @@
++import type { SessionEntry } from "@earendil-works/pi-coding-agent";
++import { expansionDigest } from "./context-expansion.js";
++import { originalProjection } from "./turn-context.js";
++import type { TurnSpan } from "./turn-filter.js";
++
++// Disposable trial: test fixture writes this branch-local entry. No public UI.
++export const PROSE_PIN_ENTRY = "transparent-compact:trial-prose-pin";
++const MAX_ROW_CHARS = 500;
++
++export function retainPinnedProse<T extends TurnSpan>(spans: T[], branch: SessionEntry[], lineBudget: number, dictionaryChars: number): T[] {
++  const entry = branch.findLast(e => e.type === "custom" && e.customType === PROSE_PIN_ENTRY);
++  if (entry?.type !== "custom") return spans;
++  const pin = entry.data as { op?: string; entryId?: string; digest?: string } | undefined;
++  if (pin?.op !== "set" || typeof pin.entryId !== "string" || typeof pin.digest !== "string") return spans;
++  const source = originalProjection(branch).find(e => e.sourceEntry.id === pin.entryId)?.messages;
++  if (source?.length !== 1 || source[0].role !== "user") return spans;
++  const content = source[0].content;
++  if (typeof content !== "string" && (!content.length || content.some(block => block.type !== "text"))) return spans;
++  if (expansionDigest(content) !== pin.digest) return spans;
++
++  // Caller passes already-filtered, canonical spans. Retained reads are allowed
++  // to cross a filter; this user prose must not be handled by that exception.
++  const matches = spans.flatMap((span, si) => (span.expansionAnchors ?? []).flatMap(({index, source}) =>
++    source.kind === "prose" && source.entryId === pin.entryId && source.digest === pin.digest &&
++    span.turnIds?.[index] === pin.entryId && span.lines[index]?.startsWith("[User]: ")
++      ? [{si,index}] : []));
++  if (matches.length !== 1) return spans;
++  const [{si,index}] = matches;
++  const row = spans[si].lines[index];
++  if (row.length + 1 > MAX_ROW_CHARS || spans[si].protectedLines?.includes(index)) return spans;
++  const protectedChars = spans.reduce((count, span) => count + (span.protectedLines ?? [])
++    .reduce((n, i) => n + span.lines[i].length + 1, 0), 0);
++  if (protectedChars + row.length + 1 + dictionaryChars > lineBudget) return spans;
++  return spans.map((span,i) => i === si ? {...span,protectedLines:[...(span.protectedLines ?? []),index]} : span);
++}
