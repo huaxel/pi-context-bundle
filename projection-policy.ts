@@ -251,6 +251,33 @@ export function toolKey(name: string, args: Record<string, unknown> | undefined)
   return undefined;
 }
 
+type CachePrices = { input: number; cacheRead: number; cacheWrite: number };
+
+/**
+ * Normalize catalog prices to ordinary input within each tier. The request's
+ * billed tier is not known here, so favor the cheapest relative reads and the
+ * most expensive relative writes across tiers. A zero write price does not
+ * make rewriting free: the replacement still costs ordinary input to ingest.
+ */
+export function projectionEconomics(
+  cost?: CachePrices & { tiers?: readonly CachePrices[] },
+): ProjectionPolicy["economics"] {
+  const fallback = DEFAULT_POLICY.economics;
+  if (!cost) return fallback;
+  let cacheReadRatio = 1;
+  let cacheWriteRatio = 1;
+  for (const { input, cacheRead, cacheWrite } of [cost, ...(cost.tiers ?? [])]) {
+    if (!Number.isFinite(input) || input <= 0 || !Number.isFinite(cacheRead) || cacheRead < 0
+      || !Number.isFinite(cacheWrite) || cacheWrite < 0) return fallback;
+    const readRatio = cacheRead / input;
+    const writeRatio = cacheWrite / input;
+    if (!Number.isFinite(readRatio) || !Number.isFinite(writeRatio)) return fallback;
+    cacheReadRatio = Math.min(cacheReadRatio, readRatio);
+    cacheWriteRatio = Math.max(cacheWriteRatio, writeRatio);
+  }
+  return { horizonTurns: fallback.horizonTurns, cacheReadRatio, cacheWriteRatio };
+}
+
 /**
  * Nadir's batching rule, adapted: advance the cut only when the cache reads
  * saved on the stale tail over the remaining horizon beat one prefix rewrite.

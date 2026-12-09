@@ -8,6 +8,8 @@
   it, and base argument aging and savings limits on the batched horizon.
   Evaluate new batches using additional savings after the cap and notice cost,
   and partially shorten a large text result when it would exceed the cap.
+- Use the active model's catalog cache prices for the projection gate when
+  available. Report-only remains the session default.
 - Trigger refetch protection only for new tool calls with the same identifiable
   target. Long targets no longer match on a shared prefix.
 - Preserve direct recovery results, cancel parent lookup between reads, and

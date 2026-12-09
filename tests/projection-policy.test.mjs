@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_POLICY, ELISION_MARKER, estimateTokens,
-  horizonCut, imageTokens, projectMessages, shouldAdvance,
+  horizonCut, imageTokens, projectMessages, projectionEconomics, shouldAdvance,
   toolKey, truncateArgs, turnIndexByMessage,
 } from "../projection-policy.ts";
 
@@ -275,6 +275,31 @@ test("shouldAdvance compares reads saved against one rewrite", () => {
   assert.equal(shouldAdvance(60_000, 140_000, econ), true);
   assert.equal(shouldAdvance(1_000, 140_000, econ), false);
   assert.equal(shouldAdvance(0, 140_000, econ), false);
+});
+
+test("catalog pricing accounts for cache writes, cheap reads and tier uncertainty", () => {
+  const sol = { input: 2, cacheRead: 0.1, cacheWrite: 2.5,
+    tiers: [{ input: 4, cacheRead: 0.2, cacheWrite: 5 }] };
+  const rates = projectionEconomics(sol);
+  assert.deepEqual(rates, { horizonTurns: 30, cacheReadRatio: 0.05, cacheWriteRatio: 1.25 });
+  // Even the maximum eligible fraction of the *whole request* is not
+  // economical here. The real cap only counts the old prefix and adds a notice.
+  const mostSaved = 100_000 * DEFAULT_POLICY.maxSavingsFraction;
+  assert.ok(shouldAdvance(mostSaved, 100_000 - mostSaved, DEFAULT_POLICY.economics));
+  assert.equal(shouldAdvance(mostSaved, 100_000 - mostSaved, rates), false);
+  assert.deepEqual(projectionEconomics({ ...sol, tiers: [{ input: 4, cacheRead: 0.04, cacheWrite: 8 }] }),
+    { horizonTurns: 30, cacheReadRatio: 0.01, cacheWriteRatio: 2 });
+  assert.deepEqual(projectionEconomics({ input: 2, cacheRead: 0.5, cacheWrite: 0 }),
+    { horizonTurns: 30, cacheReadRatio: 0.25, cacheWriteRatio: 1 });
+  assert.equal(projectionEconomics({ input: 2, cacheRead: 0, cacheWrite: 0 }).cacheReadRatio, 0);
+});
+
+test("missing or malformed catalog prices preserve the legacy heuristic", () => {
+  const valid = { input: 2, cacheRead: 0.1, cacheWrite: 2.5 };
+  for (const cost of [undefined, { ...valid, input: 0 }, { ...valid, cacheRead: NaN },
+    { ...valid, cacheWrite: -1 }, { ...valid, tiers: [{ ...valid, cacheWrite: Infinity }] }]) {
+    assert.deepEqual(projectionEconomics(cost), DEFAULT_POLICY.economics);
+  }
 });
 
 test("the horizon does not advance without an economic reason", () => {

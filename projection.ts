@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   DEFAULT_POLICY, PROJECTABLE_APIS, estimateTokens,
-  projectMessages, PROJECTION_NOTICE, toolKey,
+  projectMessages, projectionEconomics, PROJECTION_NOTICE, toolKey,
   type ProjectionMode, type ProjectionReport,
 } from "./projection-policy.ts";
 
@@ -92,6 +92,7 @@ export default function projection(pi: ExtensionAPI) {
     const usage = ctx.getContextUsage();
     const policy = {
       ...DEFAULT_POLICY, mode,
+      economics: projectionEconomics(ctx.model?.cost),
       gate: !(typeof usage?.percent === "number" && usage.percent >= DEFAULT_POLICY.pressureBypassPercent),
     };
     const conversation = messages.filter((message) => message.role !== "system");

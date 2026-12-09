@@ -201,6 +201,26 @@ test("refetch backoff reacts only to calls first seen after their target was eli
   assert.match(unrelated.content[0].text, /context projection/, "projection still elides unrelated reads");
 });
 
+test("the request gate follows active model pricing without changing pressure or report semantics", async () => {
+  const f = await fixture();
+  let percent = 40;
+  f.ctx.getContextUsage = () => ({ tokens: 160 * percent, contextWindow: 16_000, percent });
+  f.ctx.model.cost = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 };
+  assert.equal(await f.request(), f.input);
+  await f.context();
+  assert.match(f.previews.at(-1), /below the cache-cost threshold/);
+
+  await f.context("projection apply");
+  assert.equal(await f.request(), f.input);
+  percent = 65;
+  assert.notEqual(await f.request(), f.input, "window pressure still bypasses the price gate");
+
+  percent = 40;
+  f.ctx.model.cost = { input: 2, output: 8, cacheRead: 0.5, cacheWrite: 0 };
+  await f.emit("model_select", { model: f.ctx.model });
+  assert.notEqual(await f.request(), f.input, "the same history is economical at the newly selected rates");
+});
+
 test("apply mode keeps an already-applied prefix when tail growth fails the cache-cost gate", async () => {
   const f = await fixture();
   f.ctx.getContextUsage = () => ({ tokens: 4_000, contextWindow: 16_000, percent: 25 });

@@ -96,10 +96,15 @@ partially shortened when full shortening would exceed the savings cap. It makes 
 edits, so switching to report or off stops omitting material on future requests.
 Existing compaction still applies. Estimates exclude the system prompt, tool
 definitions, provider framing, and cache pricing; they are not billed savings.
-Projection uses a batched age horizon and a cache-cost heuristic. This version
-only projects OpenAI Completions, OpenAI Responses, Codex Responses, and Azure
-OpenAI Responses. It skips opaque Codex checkpoints and checkpoints with explicit
-full-fidelity retention, so those choices take precedence.
+Projection uses a batched age horizon and the active model's catalog cache
+prices. It treats a cache rewrite as at least ordinary input cost and uses the
+cheapest relative reads and most expensive relative writes across catalog tiers.
+Missing or invalid prices fall back to the default heuristic (10% reads and
+125% writes relative to ordinary input). The gate does not predict actual cache
+hits or retention surcharges, and the 65% context-pressure override still applies.
+Projection only handles OpenAI Completions, OpenAI Responses, Codex Responses,
+and Azure OpenAI Responses. Opaque Codex checkpoints and checkpoints with explicit
+full-fidelity retention still take precedence.
 
 Do not enable the bundle alongside standalone Transparent Compact, VCC,
 `restart.ts`, or `pi-context-projection`. Load the bundle on its own; its
