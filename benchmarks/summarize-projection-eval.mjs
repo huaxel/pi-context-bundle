@@ -27,11 +27,12 @@ for (const path of files) {
   assert.equal(header.type, "run");
   const experiment = header.experiment ?? "original";
   assert.ok(["original", "targeted-notice-v1", "explicit-pin-v1", "pressure-bypass-v1", "batch-excerpt-v1",
-    "literal-anchor-v1", "candidate-expand-v1"].includes(experiment));
+    "literal-anchor-v1", "candidate-expand-v1", "source-hint-v1", "bound-source-v1"].includes(experiment));
   const label = `${header.model} / ${experiment}`;
   const extra = { "explicit-pin-v1": "pinned", "targeted-notice-v1": "targeted", "batch-excerpt-v1": "excerpted",
     "literal-anchor-v1": "excerpted", "candidate-expand-v1": "excerpted" }[experiment];
-  const treatments = ["full", "projected", ...(extra ? [extra] : [])];
+  const treatments = ["full", "projected", ...(extra ? [extra] : []),
+    ...(experiment === "source-hint-v1" ? ["excerpted", "hinted"] : experiment === "bound-source-v1" ? ["excerpted", "bound"] : [])];
   if (!groups.has(label)) groups.set(label, { cases: new Map(), spend: totals(), skipped: 0, treatments, experiment });
   const g = groups.get(label);
   for (const row of rows) {
@@ -82,5 +83,7 @@ for (const [label, { cases, spend, skipped, treatments, experiment }] of groups)
     }
   };
   compare("full", "projected");
+  if (treatments.includes("hinted")) compare("excerpted", "hinted");
+  if (treatments.includes("bound")) compare("excerpted", "bound");
   for (const alternate of treatments.slice(2)) { compare("projected", alternate); compare("full", alternate); }
 }

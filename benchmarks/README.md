@@ -1,6 +1,14 @@
 # Synthetic projection replay benchmark
 
-Does the default `apply` policy retain enough evidence for the next answer? Compare full context with the actual `context_with_system` projection hook and Pi's message serializers. The cache gate and recent-message horizon stay at their defaults; every fixture must project without a pressure bypass. This does not start Pi, load user sessions, exercise compaction or cross-request backoff, or measure steady-state cache behavior.
+Does the default `apply` policy retain enough evidence for the next answer? Compare full context with the actual `context_with_system` projection hook and Pi's message serializers. The initial replay uses the default gate and recent-message horizon. Later fixtures explicitly test pressure bypass, a persistent warm-cache trace, and a real API input ceiling. These are synthetic replays, not live Pi sessions; they do not exercise normal compaction or validate production behavior.
+
+## Rollout decision
+
+**Keep report-only as the default.** The catalog-priced gate is implemented separately from the benchmark. In the measured warm traces, the legacy gate rewrote the cached prefix at request 5 and increased 24-request cost by 17.6–19.0% despite sending fewer tokens. The longer traces first paid back at request 54. At these models’ catalog prices, the updated gate left all 256 modeled requests unchanged in the offline replay; the context-pressure override remains separate.
+
+**Use bounded recovery only when sources can be identified.** The 193-byte structured excerpt fit where full-log replay exceeded the API context limit. That is a fit result, not a correctness guarantee: output allowance, answer format, and rate limits also mattered. Literal search and candidate expansion still missed cases when the model chose the wrong path or anchor. The [explicit-binding replay](bound-source.md) matched full-context accuracy on 11/11 synthetic alias cases without a follow-up, but it required explicit source aliases and a unique quoted heading. It is not a general-purpose parser or an implemented Pi tool. See also the [candidate replication](candidate-replication.md) and [source-hint comparison](source-hint.md).
+
+An independent pass re-scored final provider answers, checked the warm-cache rewrite and payback, and recomputed generation cost from the original usage fields. Across 38 JSONL logs and 1,961 metered responses, there were no answer-scoring discrepancies. Total estimated metered generation cost: **$33.43**. This is not a billing-ledger balance and excludes any charges not represented in those usage records. The remaining engineering question is how a real opt-in structured binding and bounded fallback would behave on representative sessions; that is outside this synthetic evaluation.
 
 ## Run
 

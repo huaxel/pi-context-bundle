@@ -6,6 +6,7 @@ import { parseArgs } from "node:util";
 import { performance } from "node:perf_hooks";
 import projection from "../projection.ts";
 import { ELISION_MARKER } from "../projection-policy.ts";
+import { resolveBoundSources } from "./bound-source.mjs";
 import { EXCERPT_MAX_BYTES, anchorTool, excerptTool, recoverAnchors, recoverExcerpts } from "./evidence-excerpt.mjs";
 import { anchorCases, evidenceLines, evidenceQuestion } from "./anchor-fixtures.mjs";
 import { candidateTool, expandTool, findCandidates, expandCandidates,
@@ -25,6 +26,8 @@ const { values: options } = parseArgs({ options: {
   pressure: { type: "boolean", default: false },
   "batch-recovery": { type: "boolean", default: false },
   anchors: { type: "boolean", default: false },
+  "bound-source": { type: "boolean", default: false },
+  "source-hint": { type: "boolean", default: false },
   candidates: { type: "boolean", default: false },
   case: { type: "string", multiple: true },
   replicas: { type: "string", default: "1" },
@@ -57,6 +60,8 @@ assert.ok(!options.pressure || responses, "pressure replay requires Responses");
 assert.ok(!options["batch-recovery"] || options.pressure, "batch recovery requires pressure replay");
 assert.ok(!options.anchors || options["batch-recovery"], "anchor recovery requires the batch recovery comparison");
 assert.ok(!options.candidates || options.anchors, "candidate recovery requires the anchor fixtures");
+assert.ok(!options["source-hint"] || options.candidates, "source hints require candidate recovery");
+assert.ok(!options["bound-source"] || (options.candidates && !options["source-hint"]), "bound prefetch requires candidate recovery without source hints");
 const batchTool = options.anchors ? anchorTool : excerptTool;
 const catalogCost = { input: rates[0], cacheRead: rates[1], output: rates[2], cacheWrite: rates[3] };
 const recoveryLimit = options.pressure ? 2 : 1;
@@ -97,7 +102,8 @@ const cases = options.anchors ? anchorCases : options.pressure ? {
   ...(options.pinned && { "old-unpinned": { index: 0, placement: "middle", hidden: true, unpinned: true } }),
 };
 const treatments = ["full", "projected", ...(options.pinned ? ["pinned"] : options.targeted ? ["targeted"]
-  : options["batch-recovery"] ? ["excerpted"] : [])];
+  : options["batch-recovery"] ? ["excerpted"] : []), ...(options["source-hint"] ? ["hinted"] : options["bound-source"] ? ["bound"] : [])];
+const isBatch = (treatment) => treatment === "excerpted" || treatment === "hinted" || treatment === "bound";
 const sequentialInstruction = "If needed, recover up to two earlier outputs with recover_read, one at a time. Never guess a missing identifier.";
 const excerptInstruction = options.candidates
   ? "If needed, use find_candidates once for all missing source paths. Give a literal anchor near the evidence. " +
@@ -139,7 +145,8 @@ function fixture(kind, replica) {
   // wrong source for the eventual question, not the benchmark answer path.
   const pinIndex = options.pinned ? (spec.unpinned ? 1 : spec.index) : null;
   if (pinIndex !== null) messages.push(user(`Pin the result of reading ${pathAt(pinIndex)} for this review.`));
-  if (spec.alias) messages.push(user(`In this audit, the blue rollout means ${target} and the green rollout means ${alternate}. Keep those separate.`));
+  const sourceBinding = spec.alias ? `In this audit, the blue rollout means ${target} and the green rollout means ${alternate}. Keep those separate.` : null;
+  if (sourceBinding) messages.push(user(sourceBinding));
   for (let i = 0; i < 24; i++) {
     const path = pathAt(i);
     const name = i === spec.index ? spec.tool ?? "read" : "read";
@@ -170,7 +177,7 @@ function fixture(kind, replica) {
     : spec.stale ? `What is the ${key} for rollout? Use ${target} as authoritative. ${alternate} is from a different rollout and must not be used.`
     : `For the rollout checklist, what is the exact ${key} associated with ${target}?`));
   return { id, kind, expected, target, originals, messages, hidden: !!spec.hidden, missing: !!spec.missing, key,
-    pinId: pinIndex === null ? null : `call_fixture_${pinIndex}`, pinCoversTarget: pinIndex === spec.index,
+    pinId: pinIndex === null ? null : `call_fixture_${pinIndex}`, pinCoversTarget: pinIndex === spec.index, sourceBinding,
     evidence: [{ path: target, value: firstValue, hidden: !!spec.hidden },
       ...(extraValue ? [{ path: alternate, value: extraValue, hidden: !!spec.extraHidden }] : [])] };
 }
@@ -232,10 +239,35 @@ for (const f of fixtures) {
     f.byTreatment.excerpted = [{ ...projected[0], content: projected[0].content.replace(sequentialInstruction, excerptInstruction) },
       ...projected.slice(1)];
   }
-  const wires = treatments.map((treatment) => build(f.byTreatment[treatment], false, true, treatment === "excerpted"));
-  const [fullWire, projectedWire, alternateWire] = wires.map((body) => body.input ?? body.messages);
+  if (options["source-hint"]) {
+    const [head, ...rest] = f.byTreatment.excerpted;
+    if (f.sourceBinding) assert.ok(f.messages.some((m) => m.role === "user" && m.content === f.sourceBinding));
+    f.byTreatment.hinted = f.sourceBinding ? [{ ...head, content: `${head.content}\nEarlier source mapping (copied verbatim): ${f.sourceBinding}` }, ...rest]
+      : f.byTreatment.excerpted;
+  }
+  if (options["bound-source"]) {
+    const sourceMessages = f.byTreatment.excerpted;
+    const question = sourceMessages.at(-1);
+    assert.equal(question.role, "user");
+    const binding = sourceMessages.find((m) => m.role === "user" && m.content === f.sourceBinding)?.content;
+    const recovered = resolveBoundSources(f.originals, binding, question.content);
+    f.prefetch = recovered;
+    // Attach evidence as a tool result, not a system instruction. Keep the
+    // same candidate tools available for fallback; no prefetch for controls.
+    f.byTreatment.bound = recovered ? [...sourceMessages.slice(0, -1),
+      assistant({ type: "toolCall", id: "call_bound_sources", name: "resolve_bound_sources", arguments: { paths: recovered.paths } }),
+      toolResult("resolve_bound_sources", "call_bound_sources", recovered.output), question] : sourceMessages;
+    if (recovered) {
+      assert.deepEqual(recovered.paths, f.evidence.map(({ path }) => path));
+      for (const { value } of f.evidence) assert.ok(recovered.output.includes(value), "fixture evidence must appear in the bounded excerpt");
+    }
+  }
+  const wires = treatments.map((treatment) => build(f.byTreatment[treatment], false, true, isBatch(treatment)));
+  const [fullWire, projectedWire, alternateWire, hintedWire] = wires.map((body) => body.input ?? body.messages);
   assert.ok(projectedWire[0].content.includes(ELISION_MARKER));
   if (options.targeted || options["batch-recovery"]) assert.deepEqual(alternateWire.slice(1), projectedWire.slice(1));
+  if (options["source-hint"]) assert.deepEqual(hintedWire.slice(f.sourceBinding ? 1 : 0), alternateWire.slice(f.sourceBinding ? 1 : 0));
+  if (options["bound-source"]) assert.deepEqual(f.prefetch ? [...hintedWire.slice(0, -3), hintedWire.at(-1)] : hintedWire, alternateWire);
   if (options.pinned) {
     const wireIndex = fullWire.findIndex((m) => (m.role === "tool" && m.tool_call_id === f.pinId)
       || (m.type === "function_call_output" && m.call_id === f.pinId));
@@ -253,7 +285,7 @@ for (const f of fixtures) {
   const largestResult = Math.max(...[...f.originals.values()].map((value) => Buffer.byteLength(JSON.stringify(value))));
   for (const [i, body] of wires.entries()) {
     const bytes = Buffer.byteLength(JSON.stringify(body));
-    const batch = treatments[i] === "excerpted";
+    const batch = isBatch(treatments[i]);
     const maxCalls = batch && !options.candidates ? 2 : 1 + recoveryLimit;
     const maxEvidenceBytes = batch ? (options.candidates ? Math.max(CANDIDATE_PREVIEW_BYTES, CANDIDATE_EXPANSION_BYTES)
       : EXCERPT_MAX_BYTES) : largestResult;
@@ -309,7 +341,7 @@ async function request(messages, recovery = false, allowMore = !recovery, batch 
 const metadata = { type: "run", model: model.id, rates, offset, replicas, reservation: estimate,
   ...(options.targeted && { experiment: "targeted-notice-v1" }),
   ...(options.pinned && { experiment: "explicit-pin-v1" }),
-  ...(options.pressure && { experiment: options.candidates ? "candidate-expand-v1" : options.anchors ? "literal-anchor-v1"
+  ...(options.pressure && { experiment: options["bound-source"] ? "bound-source-v1" : options["source-hint"] ? "source-hint-v1" : options.candidates ? "candidate-expand-v1" : options.anchors ? "literal-anchor-v1"
     : options["batch-recovery"] ? "batch-excerpt-v1" : "pressure-bypass-v1" }),
   ...(responses && { endpoint: "responses", effort: "low" }),
   ...(options.case && { cases: selectedCases }) };
@@ -343,7 +375,7 @@ async function condition(f, treatment) {
   const messages = f.byTreatment[treatment];
   const calls = [];
   const recoveredPaths = [];
-  const batch = treatment === "excerpted";
+  const batch = isBatch(treatment);
   let recoveryBytes = 0;
   let anchorStatuses;
   let issuedCandidates;
@@ -415,6 +447,7 @@ async function condition(f, treatment) {
     ...(options.pinned && { pinCoversTarget: f.pinCoversTarget }),
     ...(options.anchors && { anchorStatuses }),
     ...(options.candidates && { expanded }),
+    ...(options["bound-source"] && { prefetchBytes: treatment === "bound" ? Buffer.byteLength(f.prefetch?.output ?? "") : 0 }),
     ...(options.pressure && { recoveredPaths, recoveryBytes,
       hiddenPaths: f.evidence.filter(({ hidden }) => hidden).map(({ path }) => path) }),
     value, correct: value === f.expected, recoveredPath: recoveredPaths[0] ?? null, target: f.target,
@@ -425,7 +458,9 @@ async function condition(f, treatment) {
 
 try {
   const [a, b, c] = treatments;
-  const orderings = c
+  const orderings = treatments.length === 4
+    ? treatments.map((_, i) => [...treatments.slice(i), ...treatments.slice(0, i)])
+    : c
     ? [[a, b, c], [b, c, a], [c, a, b], [c, b, a], [b, a, c], [a, c, b]]
     : [treatments, [...treatments].reverse()];
   // The first fixture doubles as an access check. Stop if it fails.
