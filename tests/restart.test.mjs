@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import restartFactory, { handoffTokens } from "../restart.ts";
 
 const host = import.meta.resolve("@earendil-works/pi-coding-agent");
 const { SessionManager } = await import(host);
@@ -16,8 +17,22 @@ const tokensOf = (text) => Math.ceil(Buffer.byteLength(text) / 3);
 const reply = (stopReason = "stop") => ({ stopReason, content: [{ type: "text", text: "Generated draft" }] });
 
 async function fixture(options = {}) {
-  const { extensions: [extension], errors } = await loadExtensions([path], process.cwd());
-  assert.deepEqual(errors, []);
+  let extension;
+  if (options.requestProjection) {
+    const handlers = new Map(), tools = new Map(), commands = new Map(), shortcuts = new Map();
+    const api = {
+      on(type, handler) { handlers.set(type, [...(handlers.get(type) ?? []), handler]); },
+      registerTool(tool) { tools.set(tool.name, { definition: tool }); },
+      registerCommand(name, definition) { commands.set(name, definition); },
+      registerShortcut(name, definition) { shortcuts.set(name, definition); },
+    };
+    restartFactory(api, options.requestProjection);
+    extension = { handlers, tools, commands, shortcuts };
+  } else {
+    const { extensions: [loaded], errors } = await loadExtensions([path], process.cwd());
+    assert.deepEqual(errors, []);
+    extension = loaded;
+  }
   const confirmations = [], notifications = [], requests = [], sent = [], reviews = [];
   const status = new Map();
   let editorText = "";
@@ -189,11 +204,36 @@ test("Git snapshot is bounded, reviewable, and absent from the draft request", a
   assert.match(request, /<goal>\nNext phase\n<\/goal>/);
   assert.doesNotMatch(request, /workspace-branch|workspace-only|--workspace/);
   assert.match(f.reviews[0], /## Workspace snapshot/);
+  assert.match(f.reviews[0], /HEAD: no commit yet; dirty paths: 15/);
   assert.match(f.reviews[0], /workspace-branch/);
   assert.match(f.reviews[0], /\?\? workspace-only-00\.txt/);
   assert.match(f.reviews[0], /3 more status lines/);
   assert.doesNotMatch(f.reviews[0], /workspace-only-12|file content not for handoff/);
   assert.equal(f.sent[0].text, "Approved without snapshot");
+});
+
+test("workspace snapshot reports the current commit without file contents", async (t) => {
+  const f = await fixture();
+  const cwd = await mkdtemp(join(tmpdir(), "pi-restart-commit-"));
+  t.after(() => rm(cwd, { force: true, recursive: true }));
+  execFileSync("git", ["init", "--quiet", "-b", "main"], { cwd });
+  await writeFile(join(cwd, "committed.txt"), "committed content not for handoff");
+  execFileSync("git", ["add", "committed.txt"], { cwd });
+  execFileSync("git", [
+    "-c", "user.name=Test", "-c", "user.email=test@example.com",
+    "commit", "--quiet", "-m", "initial commit",
+  ], { cwd });
+  const hash = execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { cwd, encoding: "utf8" }).trim();
+  await writeFile(join(cwd, "changed.txt"), "uncommitted content not for handoff");
+  f.ctx.cwd = cwd;
+  f.ctx.isProjectTrusted = () => true;
+  f.user();
+  await f.restart("--workspace");
+  assert.match(f.reviews.at(-1), new RegExp(`HEAD: ${hash}; dirty paths: 1`));
+  assert.match(f.reviews.at(-1), /\?\? changed\.txt/);
+  assert.doesNotMatch(f.reviews.at(-1), /committed content not for handoff|uncommitted content not for handoff/);
+  const request = f.requests[0][1].messages[0].content[0].text;
+  assert.doesNotMatch(request, new RegExp(hash), "the snapshot stays out of the generation request");
 });
 
 test("workspace mode gracefully falls back without project trust or Git status", async () => {
@@ -211,6 +251,16 @@ test("workspace mode gracefully falls back without project trust or Git status",
   await f.restart("--workspace");
   assert.match(f.notifications.at(-1)[0], /Git status unavailable/);
   assert.deepEqual(f.reviews, ["Generated draft", "Generated draft"]);
+});
+
+test("handoff token estimate is conservative for CJK, emoji, and encoded runs", () => {
+  assert.equal(handoffTokens("a".repeat(300)), 100);
+  assert.equal(handoffTokens("你好".repeat(10)), 20);
+  assert.equal(handoffTokens("🦋".repeat(10)), 14);
+  const base64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODkrLw==";
+  assert.ok(base64.length >= 48);
+  assert.equal(handoffTokens(base64), Math.ceil(base64.length / 2));
+  assert.ok(handoffTokens(base64) > Math.round(base64.length / 3), "encoded output is budgeted denser than prose");
 });
 
 test("handoff budget fits history the window can hold", async () => {
@@ -481,6 +531,42 @@ test("pinned constraints reach the reviewed draft but never the generation reque
   assert.match(f.sent[0].text, /## Pinned constraints\n- Stay offline-safe\./);
 });
 
+test("working notes ride the reviewed handoff draft but never the generation request", async () => {
+  const projected = {
+    ledgerSection: () => "## Working notes\n- [dead_end] Rerunning -x hid the flaky test.",
+    listPins: () => [],
+  };
+  const f = await fixture({ requestProjection: projected });
+  f.user("Earlier work on the parser");
+  await f.restart();
+  assert.match(f.reviews.at(-1), /## Working notes\n- \[dead_end\] Rerunning -x hid the flaky test\./);
+  const request = f.requests[0][1];
+  assert.doesNotMatch(request.messages[0].content[0].text, /Working notes|flaky test/);
+  assert.match(f.sent[0].text, /## Working notes\n- \[dead_end\] Rerunning -x hid the flaky test\./);
+
+  await f.stage();
+  await f.restart("--staged");
+  assert.match(f.reviews.at(-1), /## Working notes\n- \[dead_end\]/);
+});
+
+test("projection-pinned sources ride the reviewed handoff draft but never the generation request", async () => {
+  const projected = {
+    ledgerSection: () => undefined,
+    listPins: () => ["src/auth.ts", "npm test"],
+  };
+  const f = await fixture({ requestProjection: projected });
+  f.user("Earlier work on authentication");
+  await f.restart();
+  assert.match(f.reviews.at(-1), /## Pinned sources\n- src\/auth\.ts\n- npm test/);
+  const request = f.requests[0][1].messages[0].content[0].text;
+  assert.doesNotMatch(request, /Pinned sources|src\/auth\.ts/);
+  assert.match(f.sent[0].text, /## Pinned sources\n- src\/auth\.ts/);
+
+  await f.stage();
+  await f.restart("--staged");
+  assert.match(f.reviews.at(-1), /## Pinned sources/);
+});
+
 test("pins apply to a staged draft and are cleared by the session reset", async () => {
   const f = await fixture();
   f.user("Stage work");
@@ -606,7 +692,7 @@ test("inspector readiness matches the history the handoff actually sends", async
   await small.restart();
   const smallHistory = historyOf(small.requests.at(-1)[1]);
   assert.match(smallPreview, /fit entirely/);
-  assert.equal(smallReadiness.included, Math.round(Buffer.byteLength(smallHistory) / 3));
+  assert.equal(smallReadiness.included, handoffTokens(smallHistory));
 
   const large = await fixture();
   large.ctx.getContextUsage = () => usage;
@@ -618,7 +704,7 @@ test("inspector readiness matches the history the handoff actually sends", async
   await large.restart();
   const largeHistory = historyOf(large.requests.at(-1)[1]);
   assert.match(largeHistory, /^\[Earlier retained history omitted to fit the context window\.\]/);
-  const sent = Math.round(Buffer.byteLength(largeHistory) / 3);
+  const sent = handoffTokens(largeHistory);
   assert.ok(sent <= largeReadiness.budget, "sent history stays within the reported budget");
   assert.ok(sent >= largeReadiness.budget * 0.9, "truncation fills the reported budget instead of stopping early");
 });

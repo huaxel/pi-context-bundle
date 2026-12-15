@@ -46,6 +46,24 @@ export interface ProjectionPolicy {
    */
   refetchBackoff: boolean;
   /**
+   * Replace an old result whose exact target was called again later with a
+   * one-line stub.
+   *
+   * A newer call on the same (tool, target) pair is usually inside the retained
+   * tail, so its result carries the evidence the older one holds; dropping the
+   * stale duplicate is the cheapest saving available. An older read of a file
+   * that was re-read, or a previous run of the command that was re-run, is
+   * superseded by definition.
+   */
+  elideSuperseded: boolean;
+  /**
+   * Replace an old read result with a stub when a later edit or write changed
+   * the same path. The snapshot was current when read and is stale now; a
+   * one-line stub that names the later change is truthful and cheaper than
+   * sending the old file again (CORVUS, arXiv 2607.22711).
+   */
+  elideStaleReads: boolean;
+  /**
    * Require an economic reason to move the horizon, not just elapsed messages.
    *
    * Every horizon move rewrites the prompt prefix, and cache reads are ~10x
@@ -80,10 +98,13 @@ export const DEFAULT_POLICY: ProjectionPolicy = {
   preserveResultTools: [
     "edit", "write", "patch", "apply_patch", "ask_user", "memory_write",
     "context_lookup", "context_expand", "context_list_entries", "context_search", "context_show_entry", "parent_lookup",
+    "projection_state", "projection_fold",
   ],
   elideResultImages: true,
   reasoning: "off",
   refetchBackoff: true,
+  elideSuperseded: true,
+  elideStaleReads: true,
   gate: true,
   pressureBypassPercent: 65,
   economics: { horizonTurns: 30, cacheReadRatio: 0.1, cacheWriteRatio: 1.25 },
@@ -98,7 +119,8 @@ export const ELISION_MARKER = "[context projection]";
 export const PROJECTION_NOTICE = `${ELISION_MARKER} Older tool arguments or tool results ` +
   "may be shortened or omitted in this request, not in the session record. " +
   "Do not infer missing details or repeat an action just to recover its output. " +
-  "Use session recovery or a fresh read-only check when exact evidence matters.";
+  "`projection_state` lists what this request omits, and `projection_unfold` returns an omitted " +
+  "result verbatim; use a fresh read-only check when current evidence matters.";
 
 // ── estimation ────────────────────────────────────────────────────────────
 
@@ -210,6 +232,35 @@ export interface ProjectionStats {
   imagesElided: number;
   argsTruncated: number;
   resultsElided: number;
+  /** Old results replaced by a stub because the same target was called again. */
+  resultsSuperseded: number;
+  /** Old read results replaced by a stub because a later write changed the file. */
+  resultsStale: number;
+}
+
+/** One old item projection shortened, for the local inspector. */
+export interface ElidedItem {
+  tool: string;
+  /** Target as recorded in the call, trimmed; empty when the call had none. */
+  target: string;
+  /** Estimated tokens this item stops sending. */
+  tokens: number;
+  superseded: boolean;
+}
+
+/**
+ * One old result whose original text left the request, so the model can ask for
+ * it back instead of re-running the tool. `id` is the tool-call id, which the
+ * session keeps: the record is not edited, only this request is.
+ */
+export interface ArchivedResult {
+  id: string;
+  tool: string;
+  /** Target as recorded in the call, trimmed; empty when the call had none. */
+  target: string;
+  /** Estimated tokens of the original result. */
+  tokens: number;
+  superseded: boolean;
 }
 
 export interface ProjectionReport extends ProjectionStats {
@@ -222,6 +273,10 @@ export interface ProjectionReport extends ProjectionStats {
   byKind: Record<string, { before: number; after: number }>;
   /** (tool, target) pairs this projection elided, for re-fetch backoff. */
   elidedKeys: string[];
+  /** Old results that left the request, for bounded model-side recovery. */
+  archived: ArchivedResult[];
+  /** Largest individual savings, largest first, for the local inspector. */
+  offenders: ElidedItem[];
   skipped: "off" | "too-small" | "gated" | null;
   /** Potential savings at the candidate horizon before applying the cap. */
   uncappedFreed: number;
@@ -238,6 +293,14 @@ export const PROJECTABLE_APIS: readonly string[] = [
 ];
 
 /** Identity of a tool call target, used for elision and re-fetch backoff. */
+/** File path a tool call reads or mutates, when it names one. */
+export function pathTarget(args: Record<string, unknown> | undefined): string | undefined {
+  if (!args) return undefined;
+  const path = args.path ?? args.file_path;
+  if (typeof path !== "string" || !path.length) return undefined;
+  return path.replace(/^(\.\/)+/, "");
+}
+
 export function toolKey(name: string, args: Record<string, unknown> | undefined): string | undefined {
   if (!name || !args) return undefined;
   for (const field of ["path", "file_path", "url", "command", "query", "pattern"]) {
@@ -341,6 +404,40 @@ export function describeTarget(callArgs: Record<string, unknown> | undefined): s
   return "";
 }
 
+/**
+ * Lines that mark the informative end of a shell or test run. A tail of fixed
+ * characters usually starts in the middle of that block, which is exactly the
+ * material a head-only shortening is meant to preserve.
+ */
+const FAILURE_TAIL = /(\berror\b|\bfailed\b|\bfailure\b|✖|✗|\bFAIL(?:ED|ING)?\b|panic:|Traceback|\bassertion\b)/i;
+
+/**
+ * Where the retained tail starts. The final line stays whole, and when the
+ * closing paragraph reports a failure the paragraph is kept from its start,
+ * bounded by the head so the two never overlap.
+ */
+function tailStartIndex(text: string, tail: number, head: number): number {
+  if (tail <= 0) return text.length;
+  const raw = Math.max(0, text.length - tail);
+  // Align to the enclosing line only when that line is short enough to matter;
+  // minified or single-line logs keep the plain character tail.
+  const lineStart = text.lastIndexOf("\n", raw - 1) + 1;
+  const start = Math.max(head, lineStart >= raw - 200 ? lineStart : raw);
+  let paragraph = start;
+  const cap = 2000;
+  const floor = Math.max(head, start - cap);
+  while (paragraph > floor) {
+    const end = paragraph - 1;
+    const begin = text.lastIndexOf("\n", end - 1) + 1;
+    if (text.slice(begin, end).trim() === "") break;
+    paragraph = begin;
+  }
+  // A single long line folds straight past the cap. Keeping it would return the
+  // whole result plus the notice, which is a request that grows, so reject it.
+  const withinCap = start - paragraph <= cap;
+  return paragraph < start && withinCap && FAILURE_TAIL.test(text.slice(paragraph)) ? paragraph : start;
+}
+
 export function elideResult(
   text: string,
   toolName: string,
@@ -358,10 +455,14 @@ export function elideResult(
     const code = text.charCodeAt(index);
     return code >= 0xdc00 && code <= 0xdfff;
   };
-  const tailStart = text.length - tail;
-  const suffix = text.slice(tailStart - Number(lowSurrogateAt(tailStart)));
-  const render = (end: number) => [text.slice(0, end + Number(lowSurrogateAt(end))), notice, suffix]
-    .filter((part) => part.length > 0).join("\n");
+  const tailStart = tailStartIndex(text, tail, head);
+  const suffixStart = tailStart - Number(lowSurrogateAt(tailStart));
+  const suffix = text.slice(suffixStart);
+  // The kept prefix never runs into the kept suffix, so no character appears twice.
+  const render = (end: number) => {
+    const stop = Math.min(suffixStart, end + Number(lowSurrogateAt(end)));
+    return [text.slice(0, stop), notice, suffix].filter((part) => part.length > 0).join("\n");
+  };
   const uncappedText = render(head);
   // Keep more of the prefix if the full shortening would exceed the budget.
   // Base the additional prefix on rendered length, including the marker.
@@ -375,12 +476,32 @@ export interface ProjectedContext {
   report: ProjectionReport;
 }
 
+/** True when a call's identifiable target matches a user-pinned source. */
+export function isPinnedTarget(
+  name: string,
+  args: Record<string, unknown> | undefined,
+  pins: readonly string[],
+): boolean {
+  if (!pins.length || !args) return false;
+  const key = toolKey(name, args);
+  for (const pin of pins) {
+    if (!pin) continue;
+    if (pin === key) return true;
+    for (const field of ["path", "file_path", "url", "command", "query", "pattern"]) {
+      const target = args[field];
+      if (typeof target === "string" && target.includes(pin)) return true;
+    }
+  }
+  return false;
+}
+
 /** Pure projection: new objects only where something changed; input untouched. */
 export function projectMessages(
   input: readonly AnyMessage[],
   policy: ProjectionPolicy = DEFAULT_POLICY,
   disabled: ReadonlySet<string> = new Set(),
   previousCut = 0,
+  pinnedTargets: readonly string[] = [],
 ): ProjectedContext {
   const byKind: Record<string, { before: number; after: number }> = {};
   const messageTokens: number[] = [];
@@ -413,6 +534,8 @@ export function projectMessages(
     imagesElided: 0,
     argsTruncated: 0,
     resultsElided: 0,
+    resultsSuperseded: 0,
+    resultsStale: 0,
     changed: false,
     messageCount: input.length,
     tokensBefore: total,
@@ -421,6 +544,8 @@ export function projectMessages(
     savedFraction: 0,
     byKind,
     elidedKeys: [],
+    archived: [],
+    offenders: [],
     skipped: null,
     uncappedFreed: 0,
     appliedCut: 0,
@@ -442,10 +567,23 @@ export function projectMessages(
 
   // toolCallId -> arguments, so elided content can name its restoring call.
   const callArgs = new Map<string, Record<string, unknown>>();
-  for (const message of input) {
+  // (tool, target) -> index of the newest call, so an older result on the same
+  // target can be recognized as superseded by one inside the retained tail.
+  const lastCallIndex = new Map<string, number>();
+  // path -> latest call that changed the file, so an older read is recognized
+  // as a stale snapshot. The newer contents may not be in the request at all.
+  const lastWriteByPath = new Map<string, { index: number; tool: string }>();
+  for (const [index, message] of input.entries()) {
     for (const block of blocksOf(message)) {
-      if (block.type === "toolCall" && typeof block.id === "string") {
-        callArgs.set(block.id, (block.arguments ?? {}) as Record<string, unknown>);
+      if (block.type !== "toolCall") continue;
+      const name = typeof block.name === "string" ? block.name : "";
+      const args = (block.arguments ?? {}) as Record<string, unknown>;
+      if (typeof block.id === "string") callArgs.set(block.id, args);
+      const key = toolKey(name, args);
+      if (key !== undefined) lastCallIndex.set(key, index);
+      if (policy.preserveArgTools.includes(name)) {
+        const path = pathTarget(args);
+        if (path !== undefined) lastWriteByPath.set(path, { index, tool: name });
       }
     }
   }
@@ -455,7 +593,10 @@ export function projectMessages(
     // Use only eligible prefix tokens so tail growth does not change the cap.
     let prefixTokens = 0;
     for (let index = 0; index < boundary; index += 1) prefixTokens += messageTokens[index];
-    return degrade(input, policy, boundary, callArgs, policy.maxSavingsFraction * prefixTokens, disabled);
+    return degrade(
+      input, policy, boundary, callArgs, policy.maxSavingsFraction * prefixTokens,
+      disabled, pinnedTargets, lastCallIndex, lastWriteByPath,
+    );
   };
   let effectiveCut = cut;
   let applied = atCut(cut);
@@ -477,6 +618,8 @@ export function projectMessages(
 
   Object.assign(report, applied.stats);
   report.elidedKeys = applied.elidedKeys;
+  report.archived = applied.archived;
+  report.offenders = [...applied.offenders].sort((a, b) => b.tokens - a.tokens).slice(0, 8);
   report.changed = applied.changed;
   report.appliedCut = applied.changed ? effectiveCut : floorCut;
   report.tokensAfter = total - applied.freed;
@@ -499,6 +642,8 @@ interface DegradeResult {
   freedByKind: Record<string, number>;
   stats: ProjectionStats;
   elidedKeys: string[];
+  archived: ArchivedResult[];
+  offenders: ElidedItem[];
 }
 
 /** The degradation pass. Pure: reads `input`, never mutates it. */
@@ -509,12 +654,35 @@ function degrade(
   callArgs: Map<string, Record<string, unknown>>,
   budget: number,
   disabled: ReadonlySet<string>,
+  pinnedTargets: readonly string[],
+  lastCallIndex: ReadonlyMap<string, number>,
+  lastWriteByPath: ReadonlyMap<string, { index: number; tool: string }>,
 ): DegradeResult {
-  const stats: ProjectionStats = { reasoningDropped: 0, imagesElided: 0, argsTruncated: 0, resultsElided: 0 };
+  const stats: ProjectionStats = {
+    reasoningDropped: 0, imagesElided: 0, argsTruncated: 0, resultsElided: 0, resultsSuperseded: 0, resultsStale: 0,
+  };
   const freedByKind: Record<string, number> = {};
   const elidedKeys: string[] = [];
+  const offenders: ElidedItem[] = [];
   const backedOff = (key: string | undefined) => policy.refetchBackoff && key !== undefined && disabled.has(key);
   const remember = (key: string | undefined) => { if (key !== undefined) elidedKeys.push(key); };
+  const note = (name: string, args: Record<string, unknown> | undefined, tokens: number, superseded: boolean) => {
+    if (tokens > 0) offenders.push({ tool: name || "unknown", target: describeTarget(args).trim(), tokens, superseded });
+  };
+  // One handle per result, so a result shortened in two blocks stays one entry.
+  const archivedById = new Map<string, ArchivedResult>();
+  const archive = (message: AnyMessage, name: string, args: Record<string, unknown> | undefined, tokens: number, superseded: boolean) => {
+    const id = typeof message.toolCallId === "string" ? message.toolCallId : "";
+    if (id.length === 0 || tokens <= 0) return;
+    const previous = archivedById.get(id);
+    archivedById.set(id, {
+      id,
+      tool: name || "unknown",
+      target: describeTarget(args).trim(),
+      tokens: tokens + (previous?.tokens ?? 0),
+      superseded: superseded || (previous?.superseded ?? false),
+    });
+  };
   const out: AnyMessage[] = [];
   let freed = 0;
   let uncappedFreed = 0;
@@ -565,14 +733,17 @@ function degrade(
         const name = typeof block.name === "string" ? block.name : "";
         const args = (block.arguments ?? {}) as Record<string, unknown>;
         const key = toolKey(name, args);
-        const skip = policy.preserveArgTools.includes(name) || backedOff(key);
+        const skip = policy.preserveArgTools.includes(name) || backedOff(key)
+          || isPinnedTarget(name, args, pinnedTargets);
         if (!skip) {
           const before = blockTokens(message, block);
           const truncated = truncateArgs(args, policy.argsMaxStringChars);
           if (truncated.changed) {
             const candidate = { ...block, arguments: truncated.value };
-            if (charge("toolArgs", before, estimateTokens(candidate)) > 0) {
+            const gain = charge("toolArgs", before, estimateTokens(candidate));
+            if (gain > 0) {
               stats.argsTruncated += 1;
+              note(name, args, gain, false);
               remember(key);
               messageChanged = true;
               nextBlocks.push(candidate);
@@ -587,16 +758,72 @@ function degrade(
         const args = callArgs.get(message.toolCallId as string);
         const key = toolKey(name, args);
         const text = typeof block.text === "string" ? block.text : null;
-        const skip = policy.preserveResultTools.includes(name) || backedOff(key);
+        const skip = policy.preserveResultTools.includes(name) || backedOff(key)
+          || isPinnedTarget(name, args, pinnedTargets);
         if (text !== null && !skip) {
+          // A newer call on the same target already carries the evidence this
+          // result holds, and that newer result stays in the retained tail.
+          const newestCall = key === undefined || !policy.elideSuperseded ? undefined : lastCallIndex.get(key);
+          if (newestCall !== undefined && newestCall > index && !text.includes(ELISION_MARKER)) {
+            const before = blockTokens(message, block);
+            const lines = text.split("\n").length;
+            const candidate = {
+              ...block,
+              text: `${ELISION_MARKER} superseded (${lines} lines / ${text.length} chars): `
+                + `\`${name}${describeTarget(args)}\` was called again later in this session`
+                + " and that newer result is kept verbatim; the original remains in the session.",
+            };
+            const supersededGain = before - estimateTokens(candidate);
+            // Pre-check the cap so a stub that does not fit leaves the possible
+            // head/tail saving as the item measured against the budget.
+            if (supersededGain > 0 && freed + supersededGain <= budget) {
+              charge("toolOutput", before, estimateTokens(candidate));
+              stats.resultsSuperseded += 1;
+              note(name, args, supersededGain, true);
+              archive(message, name, args, supersededGain, true);
+              remember(key);
+              messageChanged = true;
+              nextBlocks.push(candidate);
+              continue;
+            }
+          }
+          // A read taken before a later edit or write of the same path is a
+          // stale snapshot: the file changed after this result was produced.
+          const stalePath = policy.elideStaleReads && name === "read" ? pathTarget(args) : undefined;
+          const mutation = stalePath === undefined ? undefined : lastWriteByPath.get(stalePath);
+          if (mutation !== undefined && mutation.index > index && !text.includes(ELISION_MARKER)) {
+            const before = blockTokens(message, block);
+            const lines = text.split("\n").length;
+            const candidate = {
+              ...block,
+              text: `${ELISION_MARKER} stale read (${lines} lines / ${text.length} chars): `
+                + `\`${name}${describeTarget(args)}\` was read before \`${mutation.tool}${describeTarget({ path: stalePath })}\` `
+                + "changed that file later in this session; read it again for current contents. "
+                + "The original remains in the session.",
+            };
+            const staleGain = before - estimateTokens(candidate);
+            if (staleGain > 0 && freed + staleGain <= budget) {
+              charge("toolOutput", before, estimateTokens(candidate));
+              stats.resultsStale += 1;
+              note(name, args, staleGain, true);
+              archive(message, name, args, staleGain, true);
+              remember(key);
+              messageChanged = true;
+              nextBlocks.push(candidate);
+              continue;
+            }
+          }
           // chars/4 is the same estimate used by blockTokens and estimateTokens.
           const elided = elideResult(text, name, args, policy, 4 * Math.floor(budget - freed));
           if (elided !== null) {
             const before = blockTokens(message, block);
             const candidate = { ...block, text: elided.text };
             const uncappedAfter = estimateTokens({ ...block, text: elided.uncappedText });
-            if (charge("toolOutput", before, estimateTokens(candidate), uncappedAfter) > 0) {
+            const gain = charge("toolOutput", before, estimateTokens(candidate), uncappedAfter);
+            if (gain > 0) {
               stats.resultsElided += 1;
+              note(name, args, gain, false);
+              archive(message, name, args, gain, false);
               remember(key);
               messageChanged = true;
               nextBlocks.push(candidate);
@@ -611,7 +838,9 @@ function degrade(
       if (kind === "image" && policy.elideResultImages && message.role === "toolResult") {
         const name = typeof message.toolName === "string" ? message.toolName : "";
         const key = toolKey(name, callArgs.get(message.toolCallId as string));
-        if (policy.preserveResultTools.includes(name) || backedOff(key)) {
+        const resultArgs = callArgs.get(message.toolCallId as string);
+        if (policy.preserveResultTools.includes(name) || backedOff(key)
+          || isPinnedTarget(name, resultArgs, pinnedTargets)) {
           nextBlocks.push(block);
           continue;
         }
@@ -621,9 +850,12 @@ function degrade(
           type: "text",
           text: `${ELISION_MARKER} screenshot elided (${mime}, ~${before} tokens); original remains in the session.`,
         };
-        if (charge("image", before, estimateTokens(candidate)) > 0) {
+        const gain = charge("image", before, estimateTokens(candidate));
+        if (gain > 0) {
           stats.imagesElided += 1;
           remember(key);
+          note(name, resultArgs, gain, key !== undefined && (lastCallIndex.get(key) ?? -1) > index);
+          archive(message, name, resultArgs, gain, false);
           messageChanged = true;
           nextBlocks.push(candidate);
           continue;
@@ -637,5 +869,5 @@ function degrade(
     out.push(messageChanged ? { ...message, content: nextBlocks } : message);
   }
 
-  return { messages: out, changed, freed, uncappedFreed, freedByKind, stats, elidedKeys };
+  return { messages: out, changed, freed, uncappedFreed, freedByKind, stats, elidedKeys, archived: [...archivedById.values()], offenders };
 }

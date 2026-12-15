@@ -93,11 +93,27 @@ function parseRestartArgs(input: string): RestartArgs {
 const MAX_HANDOFF_CHARS = 8_000;
 const gitExec = promisify(execFile);
 
+async function currentCommit(cwd: string) {
+  try {
+    const { stdout } = await gitExec("git", [
+      "--no-optional-locks", "-c", "core.fsmonitor=false", "rev-parse", "--short=12", "HEAD",
+    ], { cwd, encoding: "utf8", timeout: 3_000, maxBuffer: 16 * 1024, windowsHide: true });
+    const commit = stdout.trim();
+    return commit.length > 0 ? commit : "unknown";
+  } catch {
+    // An initialized repository with no commits yet still has a useful status.
+    return "no commit yet";
+  }
+}
+
 async function workspaceSnapshot(cwd: string) {
-  const { stdout } = await gitExec("git", [
-    "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=true",
-    "status", "--porcelain=v1", "--branch", "--untracked-files=normal", "--ignore-submodules=all",
-  ], { cwd, encoding: "utf8", timeout: 3_000, maxBuffer: 128 * 1024, windowsHide: true });
+  const [{ stdout }, commit] = await Promise.all([
+    gitExec("git", [
+      "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=true",
+      "status", "--porcelain=v1", "--branch", "--untracked-files=normal", "--ignore-submodules=all",
+    ], { cwd, encoding: "utf8", timeout: 3_000, maxBuffer: 128 * 1024, windowsHide: true }),
+    currentCommit(cwd),
+  ]);
   const [branch, ...changes] = stdout.trimEnd().split(/\r?\n/);
   const bounded = (line: string) => {
     const chars = Array.from(line.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, "�"));
@@ -106,7 +122,9 @@ async function workspaceSnapshot(cwd: string) {
   return [
     "## Workspace snapshot (Git status at review time)",
     "",
-    ...[branch, ...changes.slice(0, 12)].map((line) => `    ${bounded(line)}`),
+    `    HEAD: ${bounded(commit)}; dirty paths: ${changes.length}`,
+    `    ${bounded(branch)}`,
+    ...changes.slice(0, 12).map((line) => `    ${bounded(line)}`),
     ...(changes.length > 12 ? [`    … ${changes.length - 12} more status lines`] : []),
   ].join("\n");
 }
@@ -114,13 +132,124 @@ const MAX_PINS = 10;
 const MAX_PIN_CHARS = 300;
 const MAX_GENERATION_TOKENS = 2_048;
 const REQUEST_OVERHEAD_TOKENS = 256;
-// Bytes per token for the history budget. English text and code run about four
-// bytes per token and CJK about three, so three keeps a safety margin without
-// discarding history that fits (one byte per token threw away ~75% of the
-// window). Base64-heavy tool output can tokenize denser than three bytes; that
-// overshoots into a reported provider error rather than silent truncation.
-const BYTES_PER_TOKEN = 3;
+// Conservative token estimate for the history budget. ASCII prose and code
+// average about four characters per token; charging one token per three ASCII
+// characters keeps English and CJK conservative (a CJK character is about three
+// UTF-8 bytes), while long high-entropy runs (base64, hex) are charged two
+// characters per token because they tokenize denser. This errs high instead of
+// relying on a provider error for oversize.
 const HISTORY_OMITTED = "[Earlier retained history omitted to fit the context window.]\n\n";
+
+const ENCODED_MIN_RUN = 48;
+function isEncodedChar(code: number): boolean {
+  return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)
+    || code === 0x2b || code === 0x2f || code === 0x3d || code === 0x5f || code === 0x2d;
+}
+
+function runTokens(length: number, hasLower: boolean, hasUpper: boolean, hasDigit: boolean): number {
+  const dense = length >= ENCODED_MIN_RUN && (hasDigit || (hasLower && hasUpper));
+  return dense ? length / 2 : length / 3;
+}
+
+/** Conservative token estimate used for handoff budgets and readiness. */
+export function handoffTokens(text: string): number {
+  let tokens = 0;
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x80) {
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          tokens += 4 / 3;
+          i += 2;
+          continue;
+        }
+      }
+      tokens += (code < 0x800 ? 2 : 3) / 3;
+      i += 1;
+      continue;
+    }
+    if (isEncodedChar(code)) {
+      let j = i;
+      let hasLower = false, hasUpper = false, hasDigit = false;
+      while (j < text.length) {
+        const c = text.charCodeAt(j);
+        if (c >= 0x80 || !isEncodedChar(c)) break;
+        if (c >= 0x61 && c <= 0x7a) hasLower = true;
+        else if (c >= 0x41 && c <= 0x5a) hasUpper = true;
+        else if (c >= 0x30 && c <= 0x39) hasDigit = true;
+        j += 1;
+      }
+      tokens += runTokens(j - i, hasLower, hasUpper, hasDigit);
+      i = j;
+      continue;
+    }
+    tokens += 1 / 3;
+    i += 1;
+  }
+  return Math.ceil(tokens);
+}
+
+/** Longest suffix of `text` whose conservative token estimate fits the budget. */
+function fitTail(text: string, tokenBudget: number): string {
+  if (tokenBudget <= 0) return "";
+  let index = text.length;
+  let tokens = 0;
+  let runLength = 0;
+  let hasLower = false, hasUpper = false, hasDigit = false;
+  while (index > 0) {
+    let previous = index - 1;
+    let code = text.charCodeAt(previous);
+    if (code >= 0xdc00 && code <= 0xdfff && previous > 0) {
+      const high = text.charCodeAt(previous - 1);
+      if (high >= 0xd800 && high <= 0xdbff) {
+        const weight = 4 / 3;
+        if (tokens + weight > tokenBudget + 1e-9) break;
+        tokens += weight;
+        runLength = 0;
+        hasLower = hasUpper = hasDigit = false;
+        index = previous - 1;
+        continue;
+      }
+    }
+    if (code >= 0x80) {
+      const weight = (code < 0x800 ? 2 : 3) / 3;
+      if (tokens + weight > tokenBudget + 1e-9) break;
+      tokens += weight;
+      runLength = 0;
+      hasLower = hasUpper = hasDigit = false;
+      index = previous;
+      continue;
+    }
+    if (isEncodedChar(code)) {
+      const lower = code >= 0x61 && code <= 0x7a;
+      const upper = code >= 0x41 && code <= 0x5a;
+      const digit = code >= 0x30 && code <= 0x39;
+      const oldCost = runTokens(runLength, hasLower, hasUpper, hasDigit);
+      const nextLength: number = runLength + 1;
+      const nextLower: boolean = hasLower || lower;
+      const nextUpper: boolean = hasUpper || upper;
+      const nextDigit: boolean = hasDigit || digit;
+      const weight = runTokens(nextLength, nextLower, nextUpper, nextDigit) - oldCost;
+      if (tokens + weight > tokenBudget + 1e-9) break;
+      tokens += weight;
+      runLength = nextLength;
+      hasLower = nextLower;
+      hasUpper = nextUpper;
+      hasDigit = nextDigit;
+      index = previous;
+      continue;
+    }
+    if (tokens + 1 / 3 > tokenBudget + 1e-9) break;
+    tokens += 1 / 3;
+    runLength = 0;
+    hasLower = hasUpper = hasDigit = false;
+    index = previous;
+  }
+  const suffix = text.slice(index);
+  return handoffTokens(suffix) <= tokenBudget ? suffix : "";
+}
 const CONTEXT_STATUS_ID = "restart-context";
 const NATIVE_COMPACTION_KIND = "openai-codex-native-compaction";
 
@@ -190,22 +319,19 @@ function withoutPrivateReasoning(messages: AgentMessage[]): AgentMessage[] {
   });
 }
 
-function serializeRecentHistory(messages: AgentMessage[], byteBudget: number) {
+function serializeRecentHistory(messages: AgentMessage[], tokenBudget: number) {
   const parts: string[] = [];
-  let remaining = byteBudget - Buffer.byteLength(HISTORY_OMITTED);
+  let remaining = tokenBudget - handoffTokens(HISTORY_OMITTED);
   let truncated = false;
   for (let i = messages.length - 1; i >= 0; i--) {
     const part = serializeConversation(convertToLlm(withoutPrivateReasoning([messages[i]])));
     if (!part) continue;
-    const size = Buffer.byteLength(part) + (parts.length ? 2 : 0);
+    const size = handoffTokens(part) + (parts.length ? 1 : 0);
     if (size > remaining) {
       truncated = true;
       if (!parts.length) {
-        // Keep the end of an oversized last message without splitting UTF-8.
-        const bytes = Buffer.from(part);
-        let start = bytes.length - remaining;
-        while ((bytes[start] & 0xc0) === 0x80) start++;
-        const tail = bytes.toString("utf8", start);
+        // Keep the longest suffix of an oversized last message that fits.
+        const tail = fitTail(part, remaining);
         if (tail) parts.push(tail);
       }
       break;
@@ -238,15 +364,14 @@ function handoffPlan(model: { contextWindow: number; maxTokens?: number }, goalI
     : SYSTEM_PROMPT;
   const requestText = (history: string) => `<conversation-history>\n${history}\n</conversation-history>\n\n<goal>\n${goal}\n</goal>`;
   const maxTokens = Math.min(MAX_GENERATION_TOKENS, model.maxTokens ?? MAX_GENERATION_TOKENS, Math.floor(model.contextWindow / 4));
-  // Budget in bytes, converted from the tokens the window leaves once output
-  // and request framing are reserved.
-  const budget = (model.contextWindow - maxTokens - REQUEST_OVERHEAD_TOKENS) * BYTES_PER_TOKEN
-    - Buffer.byteLength(systemPrompt) - Buffer.byteLength(requestText(""));
+  // Budget in conservative tokens once output and request framing are reserved.
+  const budget = model.contextWindow - maxTokens - REQUEST_OVERHEAD_TOKENS
+    - handoffTokens(systemPrompt) - handoffTokens(requestText(""));
   return { goal, systemPrompt, requestText, maxTokens, budget };
 }
 
 function canFitHandoff(plan: ReturnType<typeof handoffPlan>): boolean {
-  return Number.isSafeInteger(plan.budget) && plan.budget > Buffer.byteLength(HISTORY_OMITTED) && plan.maxTokens > 0;
+  return Number.isSafeInteger(plan.budget) && plan.budget > handoffTokens(HISTORY_OMITTED) && plan.maxTokens > 0;
 }
 
 export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof projection>) {
@@ -262,11 +387,20 @@ export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof
       : compactionFailed ? "Compaction failed — /restart available" : undefined);
   }
 
-  /** Pinned constraints ride the reviewed draft, never the generation request. */
+  /** Pinned constraints, pinned sources, and working notes ride the reviewed draft, never the generation request. */
   function withPins(handoff: string) {
-    if (!pins.length) return handoff;
-    const section = ["", "## Pinned constraints", ...pins.map((pin) => `- ${pin}`)].join("\n");
-    return `${handoff.replace(/\s+$/, "")}${section}`;
+    const sections: string[] = [];
+    if (pins.length) {
+      sections.push(["## Pinned constraints", ...pins.map((pin) => `- ${pin}`)].join("\n"));
+    }
+    const sources = requestProjection?.listPins() ?? [];
+    if (sources.length) {
+      sections.push(["## Pinned sources", ...sources.map((source) => `- ${source}`)].join("\n"));
+    }
+    const notes = requestProjection?.ledgerSection();
+    if (notes) sections.push(notes);
+    if (!sections.length) return handoff;
+    return `${handoff.replace(/\s+$/, "")}\n\n${sections.join("\n\n")}`;
   }
 
   function normalizePin(text: string) {
@@ -331,7 +465,46 @@ export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof
           ctx.ui.notify(`Request projection: ${mode} (this session only).`, "info");
           return;
         }
-        ctx.ui.notify("Usage: /context [projection apply|report|off]", "info");
+        if (requestProjection && /^projection\s+preview$/.test(input)) {
+          const preview = requestProjection.preview();
+          ctx.ui.notify(preview ?? "Projection preview needs a measured request: send one message in report mode and retry.", "info");
+          return;
+        }
+        if (requestProjection && /^projection\s+commit$/.test(input)) {
+          const count = requestProjection.commitFolds();
+          ctx.ui.notify(count ? `Committed ${count} pending fold${count === 1 ? "" : "s"}.`
+            : "No pending folds to commit.", "info");
+          return;
+        }
+        const pin = /^projection\s+pin(?:\s+([\s\S]+))?$/.exec(input);
+        if (requestProjection && pin) {
+          const target = pin[1]?.trim();
+          if (!target) {
+            const list = requestProjection.listPins();
+            ctx.ui.notify(list.length ? `Pinned targets: ${list.join(", ")}` : "No pinned targets.", "info");
+            return;
+          }
+          const result = requestProjection.pin(target);
+          ctx.ui.notify(result === "added" ? `Pinned projection target: ${target}`
+            : result === "duplicate" ? "That target is already pinned."
+            : "Pin must be non-empty and at most 200 characters.", result === "invalid" ? "error" : "info");
+          return;
+        }
+        const gauge = /^gauge\s+(on|off)$/.exec(input)?.[1];
+        if (requestProjection && (gauge === "on" || gauge === "off")) {
+          requestProjection.setGauge(gauge === "on");
+          ctx.ui.notify(`Context gauge: ${gauge} (this session only).`, "info");
+          return;
+        }
+        const unpin = /^projection\s+unpin(?:\s+([\s\S]+))?$/.exec(input);
+        if (requestProjection && unpin) {
+          const target = unpin[1]?.trim();
+          const removed = requestProjection.unpin(target);
+          ctx.ui.notify(removed ? `Unpinned ${removed} projection target${removed === 1 ? "" : "s"}.`
+            : target ? "That target is not pinned." : "No pinned targets to clear.", "info");
+          return;
+        }
+        ctx.ui.notify("Usage: /context [projection apply|report|off|preview|commit|pin <target>|unpin [target]|gauge on|off]", "info");
         return;
       }
       const sm = ctx.sessionManager;
@@ -359,8 +532,8 @@ export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof
         ? serializeRecentHistory(source.messages, plan.budget) : undefined;
       const readiness = !model ? ["Handoff readiness: no active model."]
         : !history ? ["Handoff readiness: the model's window is too small for a textual handoff."]
-        : [`Handoff readiness: ~${count(Math.round(Buffer.byteLength(history.text) / BYTES_PER_TOKEN))} of`
-          + ` ~${count(Math.round(plan!.budget / BYTES_PER_TOKEN))} tokens of retained conversation`
+        : [`Handoff readiness: ~${count(handoffTokens(history.text))} of`
+          + ` ~${count(plan!.budget)} tokens of retained conversation`
           + `${history.truncated ? " — older text would be omitted from the handoff request." : " fit entirely."}`];
       const checkpoints = branch.filter((entry) => entry.type === "compaction");
       const native = hasNativeCodexCheckpoint(checkpoints) ? " (includes opaque Codex context)" : "";

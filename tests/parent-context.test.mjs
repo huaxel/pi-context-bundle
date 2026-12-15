@@ -53,7 +53,7 @@ async function fixture(t) {
   return {
     parent, parentEntries, write, setChild, previews, notices,
     run: (query) => handler(query, ctx),
-    lookup: (query, signal) => tool("call", { query }, signal, undefined, ctx),
+    lookup: (query, signal, extra = {}) => tool("call", { query, ...extra }, signal, undefined, ctx),
   };
 }
 
@@ -76,7 +76,7 @@ test("parent_lookup returns bounded excerpts to the model with provenance", asyn
   const result = await f.lookup("mark");
   const text = result.content[0].text;
   assert.match(text, /^Verbatim excerpts from the session this one replaced/);
-  assert.match(text, /toolResult\nMARK: exact line/);
+  assert.match(text, /#1 toolResult \(entry old, line 1\)\nMARK: exact line/);
   assert.doesNotMatch(text, /sibling|appended|private|summary/);
   assert.equal(result.details.parentSessionId, "parent");
   assert.match((await f.lookup("[.*]")).content[0].text, /No match/);
@@ -209,8 +209,47 @@ test("parent lookup searches sessions larger than the old 32 MiB ceiling", async
   await f.setChild(f.parent, { sessionId: "parent", leaf: "needle" });
   assert.ok((await stat(f.parent)).size > 32 * 1024 * 1024);
   const result = await f.lookup("big-session-mark");
-  assert.match(result.content[0].text, /user\nBIG-SESSION-MARK here/);
+  assert.match(result.content[0].text, /user \(entry needle, line 1\)\nBIG-SESSION-MARK here/);
   assert.equal(result.content[0].text.match(/BIG-SESSION-MARK/g).length, 1);
   await f.run("big-session-mark");
   assert.match(f.previews.at(-1), /BIG-SESSION-MARK here/);
+});
+
+test("parent_lookup previews anchors and expands one candidate in bounded pages", async (t) => {
+  const f = await fixture(t);
+  const expanded = "line one\nNEEDLE " + "Z".repeat(20_000) + "\nlast line";
+  f.parentEntries.push({
+    type: "message", id: "long", parentId: "left", timestamp: new Date().toISOString(),
+    message: { role: "assistant", content: [
+      { type: "text", text: expanded },
+      { type: "text", text: "second block NEEDLE two" },
+    ] },
+  });
+  await f.write(f.parent, f.parentEntries);
+  await f.setChild(f.parent, { sessionId: "parent", leaf: "long" });
+
+  const preview = (await f.lookup("NEEDLE")).content[0].text;
+  assert.match(preview, /#1 assistant \(entry long, line 2\)/);
+  assert.match(preview, /#2 assistant \(entry long, line 1\)/);
+  assert.doesNotMatch(preview, /Z{500}/, "the preview stays trimmed");
+
+  const first = await f.lookup("NEEDLE", undefined, { expand: "#1" });
+  const firstText = first.content[0].text;
+  assert.match(firstText, /Verbatim block from the session this one replaced \(#1 assistant, entry long, line 2; \d+ chars\)/);
+  assert.match(firstText, /chars 0-8000 of \d+/);
+  assert.ok(firstText.length < 9_000, "one expand response is bounded");
+  assert.equal(first.details.parentSessionId, "parent");
+  const next = firstText.match(/cursor "(\d+)"/)?.[1];
+  assert.equal(next, "8000");
+
+  const second = await f.lookup("NEEDLE", undefined, { expand: "#1", cursor: next });
+  assert.match(second.content[0].text, /chars 8000-16000/);
+  const last = await f.lookup("NEEDLE", undefined, { expand: "2" });
+  assert.match(last.content[0].text, /second block NEEDLE two/);
+  assert.match(last.content[0].text, /#2 assistant, entry long, line 1/);
+
+  assert.match((await f.lookup("NEEDLE", undefined, { expand: "#9" })).content[0].text, /not among the 2 matches/);
+  assert.match((await f.lookup("NEEDLE", undefined, { expand: "all" })).content[0].text, /expand must be a candidate number/);
+  assert.match((await f.lookup("NEEDLE", undefined, { cursor: "8000" })).content[0].text, /cursor requires expand/);
+  assert.match((await f.lookup("ABSENT", undefined, { expand: "#1" })).content[0].text, /No match for "ABSENT"/);
 });

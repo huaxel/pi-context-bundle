@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  DEFAULT_POLICY, ELISION_MARKER, estimateTokens,
+  DEFAULT_POLICY, ELISION_MARKER, elideResult, estimateTokens,
   horizonCut, imageTokens, projectMessages, projectionEconomics, shouldAdvance,
   toolKey, truncateArgs, turnIndexByMessage,
 } from "../projection-policy.ts";
@@ -29,7 +29,7 @@ function turn(index, { resultChars = 4000, argChars = 1200, reasoning = 3000 } =
           type: "toolCall",
           id: `call-${index}`,
           name: "bash",
-          arguments: { command: `echo ${big(argChars)}`, reasoning: "goal" },
+          arguments: { command: `echo ${index} ${big(argChars)}`, reasoning: "goal" },
         },
       ],
       timestamp: 0,
@@ -343,6 +343,173 @@ test("an advancing batch does not get credit for already-applied savings", () =>
   assert.deepEqual(second.messages.slice(0, 24), first.messages.slice(0, 24));
 });
 
+// ── evidence pins ─────────────────────────────────────────────────────────
+
+test("pinned targets are never degraded", () => {
+  const messages = conversation(8);
+  messages[1].content.find((block) => block.type === "toolCall").arguments = { command: "cat /very/important/config" };
+  messages[4].content.find((block) => block.type === "toolCall").arguments = { command: "echo other" };
+  const { messages: out, report } = projectMessages(messages, apply, new Set(), 0, ["important"]);
+  const callBlock = (message) => blocks(message).find((block) => block.type === "toolCall");
+  assert.deepEqual(callBlock(out[1]), callBlock(messages[1]), "pinned call arguments stay intact");
+  assert.equal(out[2], messages[2], "pinned result stays intact");
+  assert.ok(blocks(out[5])[0].text.includes(ELISION_MARKER), "unrelated old results still elide");
+  assert.ok(report.resultsElided > 0);
+  assert.ok(report.argsTruncated > 0);
+  assert.ok(!report.elidedKeys.some((key) => key.includes("important")));
+});
+
+test("a failing tail keeps its failure paragraph instead of a mid-block slice", () => {
+  const noise = Array.from({ length: 120 }, (_, i) => `ok ${i} ${big(30, "x")}`).join("\n");
+  const failing = `${noise}\n\nFAIL src/app.test.ts\n  Expected: 1\n  Received: 2\n\n1 failed, 12 passed`;
+  const elided = elideResult(failing, "bash", { command: "npm test" }, DEFAULT_POLICY, 1_000_000);
+  assert.match(elided.text, /FAIL src\/app\.test\.ts\n {2}Expected: 1\n {2}Received: 2/);
+  assert.match(elided.text, /1 failed, 12 passed$/);
+  assert.ok(!elided.text.includes("ok 60 "), "the middle is still omitted");
+  assert.ok(elided.text.length < failing.length);
+
+  const passing = `${noise}\nall good`;
+  const short = elideResult(passing, "bash", { command: "npm test" }, DEFAULT_POLICY, 1_000_000);
+  assert.match(short.text, /all good$/);
+  assert.ok(!short.text.includes("FAIL"), "a passing tail gains no failure block");
+  assert.ok(short.text.length < 1_200, `a passing tail stays near the configured size (${short.text.length})`);
+});
+
+test("the tail starts at a line boundary instead of inside a line", () => {
+  const body = Array.from({ length: 200 }, (_, i) => `row ${i}`).join("\n");
+  const elided = elideResult(`${body}\nfinal row`, "read", { path: "rows.txt" }, DEFAULT_POLICY, 1_000_000);
+  const tail = elided.text.slice(elided.text.indexOf(ELISION_MARKER)).split("\n").slice(1);
+  assert.equal(tail.at(-1), "final row");
+  assert.match(tail[0], /^row \d+$/, `the tail starts on a whole line, not "${tail[0]}"`);
+});
+
+// ── superseded evidence ───────────────────────────────────────────────────
+
+/** One turn that reads a path. */
+function readTurn(index, path, resultChars = 3000) {
+  return [
+    { role: "user", content: [{ type: "text", text: `request ${index}` }], timestamp: 0 },
+    {
+      role: "assistant",
+      content: [{ type: "toolCall", id: `read-${index}`, name: "read", arguments: { path } }],
+      timestamp: 0,
+    },
+    {
+      role: "toolResult",
+      toolCallId: `read-${index}`,
+      toolName: "read",
+      content: [{ type: "text", text: `HEAD ${big(resultChars, "o")}\nEND OF FILE` }],
+      isError: false,
+      timestamp: 0,
+    },
+  ];
+}
+
+/** The first and last turn read the same path; the last one sits in the tail. */
+const reread = (count = 7) => Array.from({ length: count },
+  (_, index) => readTurn(index, index === 0 || index === count - 1 ? "src/app.ts" : `src/file-${index}.ts`)).flat();
+
+test("an old result superseded by a later call on the same target becomes a stub", () => {
+  const messages = reread();
+  const { messages: out, report } = projectMessages(messages, apply);
+  const stub = blocks(out[2])[0].text;
+  assert.match(stub, /^\[context projection\] superseded/);
+  assert.match(stub, /`read src\/app\.ts`/);
+  assert.equal(report.resultsSuperseded, 1);
+  assert.ok(report.resultsElided > 0, "ordinary old results still keep a head and tail");
+  assert.equal(out[20], messages[20], "the newer result keeps its content");
+  const offender = report.offenders.find((item) => item.target === "src/app.ts");
+  assert.ok(offender?.superseded);
+  assert.ok(offender.tokens > 0);
+});
+
+test("superseded elision is optional and leaves head/tail elision in place", () => {
+  const messages = reread();
+  const { messages: out, report } = projectMessages(messages, { ...apply, elideSuperseded: false });
+  assert.equal(report.resultsSuperseded, 0);
+  assert.ok(report.resultsElided > 0);
+  assert.match(blocks(out[2])[0].text, /original result of `read src\/app\.ts` remains in the session/);
+});
+
+test("a pinned target is never treated as superseded", () => {
+  const messages = reread();
+  const { messages: out, report } = projectMessages(messages, apply, new Set(), 0, ["src/app.ts"]);
+  assert.equal(out[2], messages[2], "the pinned result stays verbatim");
+  assert.equal(report.resultsSuperseded, 0);
+  assert.ok(!report.offenders.some((item) => item.target === "src/app.ts"));
+});
+
+/** One turn that edits a path. */
+function editTurn(index, path) {
+  return [
+    { role: "user", content: [{ type: "text", text: `edit request ${index}` }], timestamp: 0 },
+    {
+      role: "assistant",
+      content: [{ type: "toolCall", id: `edit-${index}`, name: "edit", arguments: { path, oldText: "a", newText: "b".repeat(200) } }],
+      timestamp: 0,
+    },
+    {
+      role: "toolResult",
+      toolCallId: `edit-${index}`,
+      toolName: "edit",
+      content: [{ type: "text", text: `Edited ${path}` }],
+      isError: false,
+      timestamp: 0,
+    },
+  ];
+}
+
+/** An old read of src/app.ts, other reads, a later edit of src/app.ts, and a tail turn. */
+const staleRead = () => [
+  ...readTurn(0, "src/app.ts"),
+  ...readTurn(1, "src/file-1.ts"),
+  ...readTurn(2, "src/file-2.ts"),
+  ...readTurn(3, "src/file-3.ts"),
+  ...readTurn(4, "src/file-4.ts"),
+  ...editTurn(5, "src/app.ts"),
+  ...readTurn(6, "src/tail.ts"),
+];
+
+test("an old read becomes a stale stub after a later edit of the same file", () => {
+  const messages = staleRead();
+  const { messages: out, report } = projectMessages(messages, apply);
+  const stub = blocks(out[2])[0].text;
+  assert.match(stub, /^\[context projection\] stale read/);
+  assert.match(stub, /`read src\/app\.ts` was read before `edit src\/app\.ts` changed that file later/);
+  assert.match(stub, /read it again for current contents/);
+  assert.equal(report.resultsStale, 1);
+  assert.equal(report.resultsSuperseded, 0);
+  const offender = report.offenders.find((item) => item.target === "src/app.ts");
+  assert.ok(offender?.superseded);
+  assert.ok(report.archived.some((item) => item.id === "read-0" && item.superseded));
+});
+
+test("stale-read elision is optional and pins still win", () => {
+  const messages = staleRead();
+  const { messages: out, report } = projectMessages(messages, { ...apply, elideStaleReads: false });
+  assert.equal(report.resultsStale, 0);
+  assert.match(blocks(out[2])[0].text, /original result of `read src\/app\.ts` remains in the session/);
+
+  const pinned = projectMessages(messages, apply, new Set(), 0, ["src/app.ts"]);
+  assert.equal(pinned.messages[2], messages[2], "a pinned read is never treated as stale");
+  assert.equal(pinned.report.resultsStale, 0);
+});
+
+test("a read after the edit is current and is not marked stale", () => {
+  const messages = [
+    ...editTurn(0, "src/app.ts"),
+    ...readTurn(1, "src/file-1.ts"),
+    ...readTurn(2, "src/app.ts"),
+    ...readTurn(3, "src/file-3.ts"),
+    ...readTurn(4, "src/file-4.ts"),
+    ...readTurn(5, "src/file-5.ts"),
+    ...readTurn(6, "src/tail.ts"),
+  ];
+  const { report } = projectMessages(messages, apply);
+  assert.equal(report.resultsStale, 0);
+  assert.ok(!report.offenders.some((item) => item.tool === "read" && item.target === "src/app.ts" && item.superseded));
+});
+
 // ── re-fetch backoff ──────────────────────────────────────────────────────
 
 test("a re-fetched target stops being elided", () => {
@@ -443,4 +610,54 @@ test("an already-applied cut is preserved instead of reverting when tail growth 
   assert.equal(second.report.skipped, null);
   assert.equal(second.report.changed, true);
   assert.equal(JSON.stringify(first.messages.slice(0, 24)), JSON.stringify(second.messages.slice(0, 24)));
+});
+
+// ── recovery handles ──────────────────────────────────────────────────────
+
+test("elided results are archived with the call id that holds the original", () => {
+  const messages = conversation(6);
+  const cut = horizonCut(messages.length, apply);
+  const originals = messages
+    .map((message, index) => [message, index])
+    .filter(([message, index]) => index < cut && message.role === "toolResult")
+    .map(([message]) => message.toolCallId);
+  const { report } = projectMessages(messages, apply);
+  assert.ok(originals.length > 0, "the fixture projects a shorter result per old turn");
+  assert.deepEqual(report.archived.map((item) => item.id), originals);
+  for (const item of report.archived) {
+    assert.equal(item.tool, "bash");
+    assert.ok(item.tokens > 0);
+    assert.equal(item.superseded, false);
+  }
+});
+
+test("one handle per result, even when a result is shortened in several blocks", () => {
+  const messages = conversation(6);
+  const { report } = projectMessages(messages, apply);
+  const ids = report.archived.map((item) => item.id);
+  assert.equal(new Set(ids).size, ids.length);
+});
+
+test("pinned and preserved results are neither elided nor archived", () => {
+  const messages = conversation(6);
+  const { report } = projectMessages(messages, apply, new Set(), 0, ["echo 1 "]);
+  const ids = report.archived.map((item) => item.id);
+  assert.equal(ids.includes("call-1"), false, "a pinned target keeps its result");
+  assert.ok(ids.length > 0, "unrelated results are still archived");
+});
+
+test("report mode lists what would be restorable before applying", () => {
+  const { report } = projectMessages(conversation(6), { ...apply, mode: "report" });
+  assert.ok(report.archived.length > 0);
+  assert.ok(report.archived.every((item) => item.tokens > 0));
+});
+
+test("a single long line that mentions a failure still shrinks", () => {
+  // One line longer than the paragraph cap folds past it; keeping it would
+  // return the whole result plus the notice, so the plain tail must win.
+  const text = `run 0\n${big(8000)}\nFAIL 1 test\n`;
+  const elided = elideResult(text, "bash", { command: "npm test" }, DEFAULT_POLICY, 100_000);
+  assert.ok(elided !== null);
+  assert.ok(elided.text.length < text.length, "elision never grows a result");
+  assert.ok(elided.text.length <= DEFAULT_POLICY.resultHeadChars + DEFAULT_POLICY.resultTailChars + 400);
 });
