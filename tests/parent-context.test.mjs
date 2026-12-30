@@ -253,3 +253,30 @@ test("parent_lookup previews anchors and expands one candidate in bounded pages"
   assert.match((await f.lookup("NEEDLE", undefined, { cursor: "8000" })).content[0].text, /cursor requires expand/);
   assert.match((await f.lookup("ABSENT", undefined, { expand: "#1" })).content[0].text, /No match for "ABSENT"/);
 });
+
+test("parent_lookup pagination reuses the expanded block without rescanning the parent", async (t) => {
+  const f = await fixture(t);
+  const expanded = "line one\nNEEDLE " + "Z".repeat(20_000) + "\nlast line";
+  f.parentEntries.push({
+    type: "message", id: "long", parentId: "left", timestamp: new Date().toISOString(),
+    message: { role: "assistant", content: [{ type: "text", text: expanded }] },
+  });
+  await f.write(f.parent, f.parentEntries);
+  await f.setChild(f.parent, { sessionId: "parent", leaf: "long" });
+  const prototype = await fileHandlePrototype(f.parent);
+  const read = prototype.read;
+  let reads = 0;
+  t.mock.method(prototype, "read", async function (...args) {
+    reads += 1;
+    return read.apply(this, args);
+  });
+  const preview = (await f.lookup("NEEDLE")).content[0].text;
+  assert.match(preview, /#1 assistant/);
+  const first = (await f.lookup("NEEDLE", undefined, { expand: "#1" })).content[0].text;
+  assert.match(first, /chars 0-8000/);
+  const afterFirst = reads;
+  assert.ok(afterFirst > 0);
+  const second = (await f.lookup("NEEDLE", undefined, { expand: "#1", cursor: "8000" })).content[0].text;
+  assert.match(second, /chars 8000-16000/);
+  assert.equal(reads, afterFirst, "pagination reuses the cached full block without re-reading the file");
+});

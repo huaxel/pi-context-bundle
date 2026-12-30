@@ -17,7 +17,7 @@ try {
   const files = artifact.files.map(({ path }) => path);
   assert.ok(files.includes("node_modules/@foliox/transparent-compact-pi/extensions/index.ts"));
   assert.ok(files.includes("node_modules/@foliox/transparent-compact-pi/skills/context-retrieval/SKILL.md"));
-  assert.ok(files.includes("projection.ts") && files.includes("projection-policy.ts"));
+  assert.ok(files.includes("projection.ts") && files.includes("projection-policy.ts") && files.includes("transparent-compact.ts"));
   assert.ok(files.includes("CHANGELOG.md"), "release notes ship with the package");
   assert.ok(!files.some((path) => path.startsWith("node_modules/@earendil-works/") || path.startsWith("node_modules/typebox/")));
   assert.ok(!files.some((path) => path.startsWith(".pi/")), "local pilot settings do not ship");

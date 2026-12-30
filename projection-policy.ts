@@ -292,13 +292,18 @@ export const PROJECTABLE_APIS: readonly string[] = [
   "azure-openai-responses",
 ];
 
+/** Canonical file path identity shared by stale-read, superseded, and refetch keys. */
+function normalizePathTarget(path: string): string {
+  return path.replace(/\\/g, "/").replace(/^(\.\/)+/, "");
+}
+
 /** Identity of a tool call target, used for elision and re-fetch backoff. */
 /** File path a tool call reads or mutates, when it names one. */
 export function pathTarget(args: Record<string, unknown> | undefined): string | undefined {
   if (!args) return undefined;
   const path = args.path ?? args.file_path;
   if (typeof path !== "string" || !path.length) return undefined;
-  return path.replace(/^(\.\/)+/, "");
+  return normalizePathTarget(path);
 }
 
 export function toolKey(name: string, args: Record<string, unknown> | undefined): string | undefined {
@@ -306,10 +311,11 @@ export function toolKey(name: string, args: Record<string, unknown> | undefined)
   for (const field of ["path", "file_path", "url", "command", "query", "pattern"]) {
     const target = args[field];
     if (typeof target !== "string" || !target.length) continue;
-    if (target.length <= 200) return JSON.stringify([name, field, target]);
+    const normalized = field === "path" || field === "file_path" ? normalizePathTarget(target) : target;
+    if (normalized.length <= 200) return JSON.stringify([name, field, normalized]);
     // A separate tuple shape distinguishes a hashed long value from a short
     // literal. Hash JS code units so even unpaired surrogates stay distinct.
-    return JSON.stringify([name, field, "sha256", createHash("sha256").update(target, "utf16le").digest("hex")]);
+    return JSON.stringify([name, field, "sha256", createHash("sha256").update(normalized, "utf16le").digest("hex")]);
   }
   return undefined;
 }

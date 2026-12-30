@@ -16,6 +16,9 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { PARENT_CHECKPOINT } from "./parent-context.ts";
+import {
+  activeCompaction, hasExplicitFidelity, isNativeCodexCheckpoint, revisionSummary,
+} from "./transparent-compact.ts";
 
 const SYSTEM_PROMPT = `You are a context transfer assistant. Given a conversation history and a goal for a new thread, generate a focused handoff prompt that:
 
@@ -251,16 +254,12 @@ function fitTail(text: string, tokenBudget: number): string {
   return handoffTokens(suffix) <= tokenBudget ? suffix : "";
 }
 const CONTEXT_STATUS_ID = "restart-context";
-const NATIVE_COMPACTION_KIND = "openai-codex-native-compaction";
 
 /** Whether a branch contains an opaque Codex checkpoint unavailable to text handoff. */
 export function hasNativeCodexCheckpoint(
   entries: ReadonlyArray<{ type?: unknown; details?: unknown }>,
 ): boolean {
-  return entries.some((entry) => {
-    if (entry.type !== "compaction" || typeof entry.details !== "object" || entry.details === null) return false;
-    return (entry.details as { kind?: unknown }).kind === NATIVE_COMPACTION_KIND;
-  });
+  return entries.some((entry) => isNativeCodexCheckpoint(entry));
 }
 
 /** Extract usable text while treating aborted/errored completions as non-handoffs. */
@@ -282,28 +281,19 @@ export function extractHandoffText(response: {
 // Transparent Compact applies filter revisions in its request hook, not in
 // Pi's saved projection. Never send the superseded summary in a handoff.
 function handoffHistory(messages: AgentMessage[], branch: SessionEntry[]) {
-  const index = branch.findLastIndex((entry) => entry.type === "compaction");
-  const checkpoint = branch[index];
-  type CheckpointText = { kind?: string; fidelity?: object; compactionId?: string; summary?: unknown };
-  if (checkpoint?.type !== "compaction") return { messages, note: "" };
-  const details = checkpoint.details as CheckpointText | undefined;
-  if (details?.kind !== "mech-compact") return { messages, note: "" };
-
-  const revision = branch.slice(index + 1).findLast((entry) => entry.type === "custom"
-    && entry.customType === "transparent-compact:filter-revision"
-    && (entry.data as CheckpointText | undefined)?.compactionId === checkpoint.id);
-  const effective = revision?.type === "custom" ? revision.data as CheckpointText : details;
-  if (revision && typeof effective.summary !== "string") {
+  const compaction = activeCompaction(branch);
+  if (!compaction || compaction.details.kind !== "mech-compact") return { messages, note: "" };
+  const { summary, unreadable } = revisionSummary(compaction);
+  if (unreadable) {
     return {
       messages: messages.filter((message) => message.role !== "compactionSummary"),
       note: "The revised checkpoint could not be read; its text is excluded from the textual handoff.",
     };
   }
-  const summary = revision ? effective.summary : undefined;
   return {
-    messages: typeof summary !== "string" ? messages : messages.map((message) =>
+    messages: summary === undefined ? messages : messages.map((message) =>
       message.role === "compactionSummary" ? { ...message, summary } : message),
-    note: Object.keys(effective.fidelity ?? {}).length
+    note: hasExplicitFidelity(compaction)
       ? "Full-fidelity turns restored by Transparent Compact are not expanded in the textual handoff."
       : "",
   };
@@ -504,7 +494,7 @@ export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof
             : target ? "That target is not pinned." : "No pinned targets to clear.", "info");
           return;
         }
-        ctx.ui.notify("Usage: /context [projection apply|report|off|preview|commit|pin <target>|unpin [target]|gauge on|off]", "info");
+        ctx.ui.notify("Usage: /context [projection apply|report|off|preview|commit|pin <target>|unpin [target]] [gauge on|off]", "info");
         return;
       }
       const sm = ctx.sessionManager;

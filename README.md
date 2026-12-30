@@ -94,10 +94,13 @@ projection after compaction and context edits, not the final provider request.
 
 The same inspector shows the **last measured request**, separately from the saved
 conversation and compaction checkpoints. A new session starts in **report only**:
-no requests are changed. Use `/context projection apply` to opt in for this
+automatic projection changes no requests. Use `/context projection apply` to opt in for this
 session, `/context projection report` to measure without trimming, or
-`/context projection off` to stop measuring. No settings or measurement logs
-are written by projection.
+`/context projection off` to stop measuring. Explicit model actions
+(`projection_fold`, `projection_scope`, `projection_note`, and the gauge) work in
+report mode, except that folds and scopes are refused in off mode and on request
+formats or checkpoints that cannot safely rewrite an earlier result. No settings
+or measurement logs are written by projection.
 
 Use `/context projection preview` for a one-line account of what the next
 apply-mode request would omit: counts by kind and the largest individual items.
@@ -241,7 +244,10 @@ template as empty-extension masks so two compactors never load at once:
 { "source": "npm:@foliox/transparent-compact-pi@0.13.5", "extensions": [], "skills": [] }
 ```
 
-What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
+What changed in each release is in [CHANGELOG.md](CHANGELOG.md). Keep release
+notes around 2-3 rows (about 200 words); the tracked pre-push hook checks the
+budget after `git config core.hooksPath .githooks`, and
+`npm run check:release-notes` checks the working tree.
 
 ## Checks
 

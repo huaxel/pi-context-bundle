@@ -2,15 +2,28 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import {
   DEFAULT_POLICY, ELISION_MARKER, PROJECTABLE_APIS, describeTarget, estimateTokens,
-  horizonCut, isPinnedTarget, projectMessages, projectionEconomics, PROJECTION_NOTICE, toolKey,
+  isPinnedTarget, projectMessages, projectionEconomics, PROJECTION_NOTICE, toolKey,
   type ArchivedResult, type ElidedItem, type ProjectionMode, type ProjectionReport,
 } from "./projection-policy.ts";
+import { activeCompaction, hasExplicitFidelity, isNativeCodexCheckpoint } from "./transparent-compact.ts";
 
 /** Old results kept verbatim for model-side recovery. In memory, per session. */
 interface ArchivedOriginal extends ArchivedResult {
   /** Stable label shown by `projection_state`; never appears in the request. */
   serial: number;
   text: string;
+  /** True when this entry exists only because of a model fold or scope. */
+  foldOnly?: boolean;
+}
+
+/** Authoritative model fold state, independent of the bounded recovery archive. */
+interface FoldState {
+  id: string;
+  serial: number;
+  tool: string;
+  target: string;
+  tokens: number;
+  textLength: number;
   /**
    * The model's own one-line finding that is active in requests, whatever the
    * result's age.
@@ -55,18 +68,9 @@ function normalizeQuery(text: string): string {
 // Pinned Transparent Compact 0.13.5 stores explicit fidelity in a checkpoint
 // or a later filter revision. Those user choices take precedence over elision.
 function protectedCheckpoint(ctx: ExtensionContext): boolean {
-  const branch = ctx.sessionManager.getBranch();
-  const index = branch.findLastIndex((entry) => entry.type === "compaction");
-  const checkpoint = branch[index];
-  if (checkpoint?.type !== "compaction") return false;
-  const details = checkpoint.details as { kind?: string; fidelity?: object } | undefined;
-  if (details?.kind === "openai-codex-native-compaction") return true;
-  type Revision = { compactionId?: string; fidelity?: object };
-  const revision = branch.slice(index + 1).findLast((entry) => entry.type === "custom"
-    && entry.customType === "transparent-compact:filter-revision"
-    && (entry.data as Revision | undefined)?.compactionId === checkpoint.id);
-  const fidelity = revision?.type === "custom" ? (revision.data as Revision).fidelity : details?.fidelity;
-  return Object.keys(fidelity ?? {}).length > 0;
+  const compaction = activeCompaction(ctx.sessionManager.getBranch());
+  return compaction !== undefined
+    && (isNativeCodexCheckpoint(compaction.checkpoint) || hasExplicitFidelity(compaction));
 }
 
 export default function projection(pi: ExtensionAPI) {
@@ -82,6 +86,9 @@ export default function projection(pi: ExtensionAPI) {
   // session keeps every result, so this is a recovery cache, not a second record.
   const archive = new Map<string, ArchivedOriginal>();
   let archiveChars = 0;
+  // Authoritative fold notes survive archive eviction: a warm cached prefix
+  // must never revert to an original result because its recovery cache aged out.
+  const folds = new Map<string, FoldState>();
   let nextSerial = 0;
   // Open subtask scopes, innermost last. A scope remembers the tool-call id
   // that opened it so closing can find the span it covers in the conversation.
@@ -111,6 +118,7 @@ export default function projection(pi: ExtensionAPI) {
     seenCalls.clear();
     archive.clear();
     archiveChars = 0;
+    folds.clear();
     nextSerial = 0;
     scopes.length = 0;
     lastConversation = [];
@@ -172,11 +180,29 @@ export default function projection(pi: ExtensionAPI) {
     return parts.join("\n");
   }
 
-  function label(item: ArchivedOriginal): string {
+  function serialFor(id: string): number {
+    const existing = archive.get(id)?.serial ?? folds.get(id)?.serial;
+    if (existing !== undefined) return existing;
+    nextSerial += 1;
+    return nextSerial;
+  }
+
+  function evictArchive() {
+    while (archive.size > ARCHIVE_ENTRIES || archiveChars > ARCHIVE_CHARS) {
+      const oldest = archive.keys().next();
+      if (oldest.done) break;
+      const dropped = archive.get(oldest.value);
+      archive.delete(oldest.value);
+      archiveChars -= dropped?.text.length ?? 0;
+    }
+  }
+
+  function label(item: ArchivedOriginal | FoldState): string {
+    const fold = folds.get(item.id);
     const target = item.target ? ` ${item.target}` : "";
-    const superseded = item.superseded ? " (superseded)" : "";
-    const pending = item.pendingNote !== undefined;
-    const folded = item.note ? (pending ? " [folded, update pending]" : " [folded]") : (pending ? " [fold pending]" : "");
+    const superseded = "superseded" in item && item.superseded ? " (superseded)" : "";
+    const pending = fold?.pendingNote !== undefined;
+    const folded = fold?.note ? (pending ? " [folded, update pending]" : " [folded]") : (pending ? " [fold pending]" : "");
     return `#${item.serial} ${item.tool}${target} ~${item.tokens.toLocaleString("en-US")}${superseded}${folded}`;
   }
 
@@ -196,19 +222,13 @@ export default function projection(pi: ExtensionAPI) {
       const text = resultText(results.get(item.id));
       if (text.length === 0) continue;
       const previous = archive.get(item.id);
+      const serial = serialFor(item.id);
       if (previous) archiveChars -= previous.text.length;
       archive.delete(item.id);
-      if (previous === undefined) nextSerial += 1;
-      archive.set(item.id, { ...item, serial: previous?.serial ?? nextSerial, text, note: previous?.note, pendingNote: previous?.pendingNote });
+      archive.set(item.id, { ...item, serial, text, foldOnly: previous?.foldOnly ?? false });
       archiveChars += text.length;
     }
-    while (archive.size > ARCHIVE_ENTRIES || archiveChars > ARCHIVE_CHARS) {
-      const oldest = archive.keys().next();
-      if (oldest.done) break;
-      const dropped = archive.get(oldest.value);
-      archive.delete(oldest.value);
-      archiveChars -= dropped?.text.length ?? 0;
-    }
+    evictArchive();
   }
 
   /**
@@ -256,6 +276,12 @@ export default function projection(pi: ExtensionAPI) {
     } else if ((last?.report.archived.length ?? 0) > 0) {
       lines.push(`${last?.report.archived.length} old results would be restorable once projection applies; none is omitted yet.`);
     }
+    const uncached = [...folds.values()].filter((fold) => !archive.has(fold.id));
+    if (uncached.length > 0) {
+      const shown = uncached.slice(-6).map(label).join("; ");
+      const more = uncached.length > 6 ? ` and ${uncached.length - 6} older` : "";
+      lines.push(`Folded results whose originals are no longer cached (${uncached.length}): ${shown}${more}; re-read the source if needed.`);
+    }
     if (pins.size > 0) lines.push(`Pinned targets, never omitted: ${[...pins].join(", ")}.`);
     if (scopes.length > 0) {
       lines.push(`Open scope: ${scopes.map((scope) => `"${scope.goal}"`).join(" > ")}; `
@@ -270,9 +296,12 @@ export default function projection(pi: ExtensionAPI) {
     return text.length <= 1800 ? text : `${text.slice(0, 1800)}…`;
   }
 
-  function foldStub(entry: ArchivedOriginal): string {
-    return `${ELISION_MARKER} folded to note: "${entry.note}" `
-      + `(original ${entry.text.length} chars; projection_unfold #${entry.serial} restores it)`;
+  function foldStub(fold: FoldState): string {
+    const restore = archive.has(fold.id)
+      ? `projection_unfold #${fold.serial} restores it`
+      : "original is no longer cached; re-read it if needed";
+    return `${ELISION_MARKER} folded to note: "${fold.note}" `
+      + `(original ${fold.textLength} chars; ${restore})`;
   }
 
   /**
@@ -292,17 +321,17 @@ export default function projection(pi: ExtensionAPI) {
 
   function pendingFoldCount(): number {
     let count = 0;
-    for (const entry of archive.values()) if (entry.pendingNote !== undefined) count += 1;
+    for (const fold of folds.values()) if (fold.pendingNote !== undefined) count += 1;
     return count;
   }
 
   /** Let pending folds rewrite the prefix now. Returns how many were committed. */
   function commitPendingFolds(): number {
     let count = 0;
-    for (const entry of archive.values()) {
-      if (entry.pendingNote !== undefined) {
-        entry.note = entry.pendingNote;
-        entry.pendingNote = undefined;
+    for (const fold of folds.values()) {
+      if (fold.pendingNote !== undefined) {
+        fold.note = fold.pendingNote;
+        fold.pendingNote = undefined;
         count += 1;
       }
     }
@@ -312,14 +341,14 @@ export default function projection(pi: ExtensionAPI) {
   /**
    * A fold invalidates the cached prefix from its result onward, so it waits
    * unless rewriting the prefix costs nothing: the provider reported no cache
-   * read for the last response, or the batch horizon just moved and projection
-   * is rewriting the prefix anyway. High window pressure commits regardless.
+   * read for the last response, or high window pressure commits regardless.
+   * Batch-boundary commits are decided after projection, only when projection
+   * actually advanced the applied cut.
    */
-  function shouldCommitFolds(usage: ReturnType<ExtensionContext["getContextUsage"]>, conversationCount: number): boolean {
+  function shouldCommitFolds(usage: ReturnType<ExtensionContext["getContextUsage"]>): boolean {
     if (pendingFoldCount() === 0) return false;
     if (observed.responses === 0 || observed.lastCacheRead === 0) return true;
-    if (typeof usage?.percent === "number" && usage.percent >= DEFAULT_POLICY.pressureBypassPercent) return true;
-    return mode === "apply" && horizonCut(conversationCount, DEFAULT_POLICY) > appliedCut;
+    return typeof usage?.percent === "number" && usage.percent >= DEFAULT_POLICY.pressureBypassPercent;
   }
 
   /**
@@ -328,14 +357,14 @@ export default function projection(pi: ExtensionAPI) {
    * only what projection itself removes.
    */
   function applyFolds(input: readonly Record<string, unknown>[]): { messages: Record<string, unknown>[]; changed: boolean } {
-    if (archive.size === 0) return { messages: input as Record<string, unknown>[], changed: false };
+    if (folds.size === 0) return { messages: input as Record<string, unknown>[], changed: false };
     let changed = false;
     const output = input.map((message) => {
       if (message.role !== "toolResult" || typeof message.toolCallId !== "string") return message;
-      const entry = archive.get(message.toolCallId);
-      if (!entry?.note) return message;
+      const fold = folds.get(message.toolCallId);
+      if (!fold?.note) return message;
       changed = true;
-      return { ...message, content: [{ type: "text", text: foldStub(entry) }] };
+      return { ...message, content: [{ type: "text", text: foldStub(fold) }] };
     });
     return changed ? { messages: output, changed } : { messages: input as Record<string, unknown>[], changed };
   }
@@ -450,11 +479,20 @@ export default function projection(pi: ExtensionAPI) {
 
   function inspect(): string[] {
     const heading = `Request projection: ${mode === "report" ? "report only" : mode}.`;
-    const controls = "/context projection apply | report | off | preview | pin <target> | unpin [target] | gauge on|off (this session only)";
+    const controls = [
+      "/context projection apply|report|off|preview|commit|pin|unpin · /context gauge on|off",
+    ];
     const pinLines = pins.size ? [`Pinned targets: ${[...pins].join(", ")}`] : [];
-    if (mode === "off") return [heading, ...pinLines, ...observedLine(), controls];
-    if (blocked) return [heading, ...pinLines, ...observedLine(), `Last request: skipped (${blocked}).`, controls];
-    if (!last) return [heading, ...pinLines, ...observedLine(), "No request measured in this mode yet.", controls];
+    const statusLines: string[] = [];
+    if (gaugeOn) statusLines.push("Gauge: on.");
+    const pending = pendingFoldCount();
+    if (pending > 0) statusLines.push(`Pending folds: ${pending} (commit with /context projection commit).`);
+    if (scopes.length > 0) statusLines.push(`Open scopes: ${scopes.map((scope) => `"${scope.goal}"`).join(" > ")}.`);
+    if (notes.length > 0) statusLines.push(`Working notes: ${notes.length}.`);
+    const header = [heading, ...pinLines, ...statusLines];
+    if (mode === "off") return [...header, ...observedLine(), ...controls];
+    if (blocked) return [...header, ...observedLine(), `Last request: skipped (${blocked}).`, ...controls];
+    if (!last) return [...header, ...observedLine(), "No request measured in this mode yet.", ...controls];
     const { report, applied, netSavings } = last;
     const summary = report.skipped === "gated" ? "below the cache-cost threshold"
       : report.skipped === "too-small" ? "conversation too short to project"
@@ -467,8 +505,8 @@ export default function projection(pi: ExtensionAPI) {
       : [];
     const largest = netSavings > 0 && report.offenders.length
       ? [`Largest: ${describeOffenders(report.offenders)}.`] : [];
-    return [heading, ...pinLines, `Last request: ${summary}.`, ...counts, ...largest,
-      ...observedLine(), "Projection does not change the saved session.", controls];
+    return [...header, `Last request: ${summary}.`, ...counts, ...largest,
+      ...observedLine(), "Projection does not change the saved session.", ...controls];
   }
 
   /**
@@ -499,15 +537,32 @@ export default function projection(pi: ExtensionAPI) {
     return ["## Working notes", ...notes.map((note) => `- [${note.kind}] ${note.text}`)].join("\n");
   }
 
+  function foldBlockReason(ctx: ExtensionContext): string | undefined {
+    if (mode === "off") return "Request projection is off for this session; use /context projection report or apply before folding.";
+    const api = ctx.model?.api;
+    if (api === undefined || !PROJECTABLE_APIS.includes(api)) {
+      return "This request format cannot safely rewrite an earlier tool result, so folds and scopes are unavailable.";
+    }
+    if (protectedCheckpoint(ctx)) {
+      return "The active checkpoint has explicit retention choices or opaque provider state, so folds and scopes are unavailable.";
+    }
+    return undefined;
+  }
+
   pi.on("context_with_system", (event, ctx) => {
     // Folds resolve against the view Pi built from the session, which always
     // holds originals; the folded view is what projection and the model see.
     lastConversation = event.messages as unknown as Record<string, unknown>[];
     const usage = ctx.getContextUsage();
-    const conversationCount = lastConversation.filter((message) => message.role !== "system").length;
-    if (shouldCommitFolds(usage, conversationCount)) commitPendingFolds();
-    const folded = applyFolds(lastConversation);
-    const messages = folded.messages as unknown as typeof event.messages;
+    const api = ctx.model?.api;
+    const projectableApi = api !== undefined && PROJECTABLE_APIS.includes(api);
+    const checkpointProtected = protectedCheckpoint(ctx);
+    const foldsAllowed = mode !== "off" && projectableApi && !checkpointProtected;
+    if (foldsAllowed && shouldCommitFolds(usage)) commitPendingFolds();
+    let folded = foldsAllowed
+      ? applyFolds(lastConversation)
+      : { messages: lastConversation as Record<string, unknown>[], changed: false };
+    let messages = folded.messages as unknown as typeof event.messages;
     const gauge = gaugeLine(usage, mode === "apply");
     const workingNotes = notesText();
     // The gauge and working notes are independent of projection: they survive
@@ -528,13 +583,12 @@ export default function projection(pi: ExtensionAPI) {
     // in place, rather than moving its prompt or tool declarations earlier.
     const noticeIndex = messages.findIndex((message) => message.role === "system");
     const noticeHost = messages[noticeIndex];
-    const api = ctx.model?.api;
     // Conservative allowlist: retaining thinking blocks alone does not make
     // rewriting their preceding context safe on signed protocols. Anthropic
     // Messages stays out: models with preserved thinking bind each thinking
     // block signature to the exact system prompt, tools, and earlier messages,
     // so rewriting old content or adding the notice trips a 400 prefix check.
-    if (api === undefined || !PROJECTABLE_APIS.includes(api)) {
+    if (!projectableApi) {
       blocked = "no supported request format";
       return untouched() ? undefined : { messages: finish(messages) };
     }
@@ -542,7 +596,7 @@ export default function projection(pi: ExtensionAPI) {
       blocked = "no system prompt to carry the required projection notice";
       return untouched() ? undefined : { messages: finish(messages) };
     }
-    if (protectedCheckpoint(ctx)) {
+    if (checkpointProtected) {
       blocked = "checkpoint has explicit retention choices or opaque provider state";
       return untouched() ? undefined : { messages: finish(messages) };
     }
@@ -568,13 +622,24 @@ export default function projection(pi: ExtensionAPI) {
         }
       }
     }
-    const { messages: projected, report } = projectMessages(
-      conversation as unknown as Parameters<typeof projectMessages>[0],
+    const project = () => projectMessages(
+      messages.filter((message) => message.role !== "system") as unknown as Parameters<typeof projectMessages>[0],
       policy,
       refetched,
       appliedCut,
       [...pins],
     );
+    let { messages: projected, report } = project();
+    const wouldApply = (result: typeof report) =>
+      mode === "apply" && result.changed && Math.max(0, result.savedTokens - estimateTokens(PROJECTION_NOTICE)) > 0;
+    // A pending fold may ride a batch-boundary rewrite only when projection
+    // actually advanced the applied cut; a gated request must not commit it.
+    if (foldsAllowed && pendingFoldCount() > 0 && wouldApply(report) && report.appliedCut > appliedCut) {
+      commitPendingFolds();
+      folded = applyFolds(lastConversation);
+      messages = folded.messages as unknown as typeof event.messages;
+      ({ messages: projected, report } = project());
+    }
     const netSavings = Math.max(0, report.savedTokens - estimateTokens(PROJECTION_NOTICE));
     const applied = mode === "apply" && report.changed && netSavings > 0;
     last = { report, applied, netSavings };
@@ -639,9 +704,13 @@ export default function projection(pi: ExtensionAPI) {
         return { content: [{ type: "text", text: `"${params.target}" matches ${found.entries.length} omitted results: ${candidates}. Repeat the call with one label.` }], details: undefined };
       }
       const entry = found.entry;
-      const hadNote = entry.note !== undefined || entry.pendingNote !== undefined;
-      entry.note = undefined;
-      entry.pendingNote = undefined;
+      const fold = folds.get(entry.id);
+      const hadNote = fold?.note !== undefined || fold?.pendingNote !== undefined;
+      folds.delete(entry.id);
+      if (entry.foldOnly) {
+        archiveChars -= entry.text.length;
+        archive.delete(entry.id);
+      }
       const body = entry.text;
       const cursor = Number(params.cursor ?? "");
       const start = Number.isInteger(cursor) && cursor > 0 && cursor < body.length ? cursor : 0;
@@ -730,7 +799,11 @@ export default function projection(pi: ExtensionAPI) {
         description: "One-line result of the subtask; required when action is \"close\".",
       })),
     }),
-    async execute(toolCallId, params) {
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      const blockedReason = foldBlockReason(ctx);
+      if (blockedReason) {
+        return { content: [{ type: "text", text: `Scope unavailable. ${blockedReason}` }], details: undefined };
+      }
       const action = params.action.trim().toLowerCase();
       if (action === "open") {
         const goal = (params.goal ?? "").replace(/\s+/g, " ").trim();
@@ -776,27 +849,25 @@ export default function projection(pi: ExtensionAPI) {
           continue;
         }
         const previous = archive.get(ref.id);
-        if (previous === undefined) nextSerial += 1;
-        const serial = previous?.serial ?? nextSerial;
+        const existingFold = folds.get(ref.id);
+        const serial = serialFor(ref.id);
         const note = folded === 0 ? `scope "${scope.goal}": ${result}` : `scope "${scope.goal}" detail`;
         const boundedNote = note.length > 400 ? `${note.slice(0, 399)}…` : note;
+        folds.set(ref.id, {
+          id: ref.id, serial, tool: ref.tool, target: ref.target, tokens: estimateTokens(ref.text),
+          textLength: ref.text.length, note: existingFold?.note, pendingNote: boundedNote,
+        });
         if (previous) archiveChars -= previous.text.length;
         archive.delete(ref.id);
         archive.set(ref.id, {
           id: ref.id, tool: ref.tool, target: ref.target, tokens: estimateTokens(ref.text),
           superseded: previous?.superseded ?? false, serial, text: ref.text,
-          note: previous?.note, pendingNote: boundedNote,
+          foldOnly: previous?.foldOnly ?? true,
         });
         archiveChars += ref.text.length;
         folded += 1;
       }
-      while (archive.size > ARCHIVE_ENTRIES || archiveChars > ARCHIVE_CHARS) {
-        const oldest = archive.keys().next();
-        if (oldest.done) break;
-        const dropped = archive.get(oldest.value);
-        archive.delete(oldest.value);
-        archiveChars -= dropped?.text.length ?? 0;
-      }
+      evictArchive();
       const skipped = pinned > 0 ? ` ${pinned} pinned result${pinned === 1 ? "" : "s"} left verbatim.` : "";
       return { content: [{ type: "text", text: folded === 0
         ? `Closed scope "${scope.goal}": ${result}. No unpinned tool results were found in the span to collapse.${skipped}`
@@ -823,7 +894,11 @@ export default function projection(pi: ExtensionAPI) {
         description: "What later work needs from this result: the finding, number, or failure reason. At most 400 characters.",
       }),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const blockedReason = foldBlockReason(ctx);
+      if (blockedReason) {
+        return { content: [{ type: "text", text: `Fold unavailable. ${blockedReason}` }], details: undefined };
+      }
       const note = params.note.replace(/\s+/g, " ").trim();
       if (note.length === 0 || note.length > 400) {
         return { content: [{ type: "text", text: "A fold note must be 1 to 400 characters after trimming." }], details: undefined };
@@ -846,25 +921,29 @@ export default function projection(pi: ExtensionAPI) {
         return { content: [{ type: "text", text: `${ref.tool}${ref.target ? ` ${ref.target}` : ""} is pinned by the user, so it stays verbatim; ask them to unpin it if that is wrong.` }], details: undefined };
       }
       const previous = archive.get(ref.id);
-      if (previous === undefined) nextSerial += 1;
-      const serial = previous?.serial ?? nextSerial;
+      const existingFold = folds.get(ref.id);
+      const serial = serialFor(ref.id);
       const text = ref.text.length > 0 ? ref.text : previous?.text ?? "";
-      if (previous) archiveChars -= previous.text.length;
-      archive.delete(ref.id);
-      archive.set(ref.id, {
-        id: ref.id, tool: ref.tool, target: ref.target, tokens: estimateTokens(text),
-        superseded: previous?.superseded ?? false, serial, text, note: previous?.note, pendingNote: note,
+      folds.set(ref.id, {
+        id: ref.id, serial, tool: ref.tool, target: ref.target, tokens: estimateTokens(text),
+        textLength: text.length, note: existingFold?.note, pendingNote: note,
       });
-      archiveChars += text.length;
-      while (archive.size > ARCHIVE_ENTRIES || archiveChars > ARCHIVE_CHARS) {
-        const oldest = archive.keys().next();
-        if (oldest.done || oldest.value === ref.id) break;
-        const dropped = archive.get(oldest.value);
-        archive.delete(oldest.value);
-        archiveChars -= dropped?.text.length ?? 0;
+      if (text.length > 0) {
+        if (previous) archiveChars -= previous.text.length;
+        archive.delete(ref.id);
+        archive.set(ref.id, {
+          id: ref.id, tool: ref.tool, target: ref.target, tokens: estimateTokens(text),
+          superseded: previous?.superseded ?? false, serial, text,
+          foldOnly: previous?.foldOnly ?? true,
+        });
+        archiveChars += text.length;
       }
+      evictArchive();
+      const restore = archive.has(ref.id)
+        ? `projection_unfold #${serial} restores it`
+        : "the original is too large for the recovery cache; re-read it if needed";
       return { content: [{ type: "text", text: `Folded #${serial} ${ref.tool}${ref.target ? ` ${ref.target}` : ""} to: "${note}". `
-        + `The original stays in the session; projection_unfold #${serial} restores it. `
+        + `The original stays in the session; ${restore}. `
         + "While the cached prefix is warm the fold applies at the next cold-cache turn, window pressure, or `/context projection commit`." }], details: undefined };
     },
   });

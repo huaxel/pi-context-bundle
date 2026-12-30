@@ -37,6 +37,7 @@
     "test": "node --test",
     "test:tui": "python3 scripts/check-tui.py",
     "typecheck": "tsc --noEmit --strict --allowImportingTsExtensions --moduleResolution bundler --module esnext --target esnext --skipLibCheck index.ts",
+    "check:release-notes": "node scripts/check-release-notes.mjs",
     "verify:pack": "node scripts/check-packed.mjs"
   },
   "files": [
@@ -45,6 +46,7 @@
     "parent-context.ts",
     "projection.ts",
     "projection-policy.ts",
+    "transparent-compact.ts",
     "README.md",
     "LICENSE",
     "CHANGELOG.md"

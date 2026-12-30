@@ -724,3 +724,78 @@ test("working notes are capped and deduplicated", async () => {
   assert.match(await f.callTool("projection_note", { action: "add", kind: "fact", text: "fact 0" }), /Already noted/);
   assert.match(await f.callTool("projection_note", { action: "add", kind: "fact", text: "fact 10" }), /full \(10\)/);
 });
+
+test("folds and scopes refuse unsupported APIs, protected checkpoints, and off mode", async () => {
+  const f = await fixture();
+  await f.request();
+  await f.callTool("projection_fold", { target: "read fixture31", note: "stays pending" });
+  f.ctx.model.api = "anthropic-messages";
+  assert.equal(await f.request(), f.input, "an unsupported API never rewrites an earlier result");
+  assert.match(await f.callTool("projection_fold", { target: "read fixture31", note: "blocked" }), /Fold unavailable/);
+  assert.match(await f.callTool("projection_scope", { action: "open", goal: "blocked" }), /Scope unavailable/);
+
+  f.ctx.model.api = "openai-completions";
+  await f.emit("session_start", { reason: "resume" });
+  await f.request();
+  f.sm.appendCompaction("checkpoint", f.sm.getLeafId(), 12_000, { fidelity: { a: "full" } });
+  assert.match(await f.callTool("projection_fold", { target: "read fixture31", note: "blocked" }), /Fold unavailable/);
+  assert.match(await f.callTool("projection_scope", { action: "open", goal: "blocked" }), /Scope unavailable/);
+
+  const g = await fixture();
+  await g.request();
+  await g.callTool("projection_fold", { target: "read fixture31", note: "off pending" });
+  await g.context("projection off");
+  assert.equal(await g.request(), g.input, "off mode never applies a pending fold");
+  assert.match(await g.callTool("projection_fold", { target: "read fixture31", note: "blocked" }), /Fold unavailable/);
+});
+
+test("a folded result survives recovery-archive eviction", async () => {
+  const f = await fixture();
+  const span = scopeConversation(f);
+  const huge = span.find((message) => message.role === "toolResult" && message.toolCallId === "scope-read-0");
+  huge.content = [{ type: "text", text: "scope content 0 " + "x".repeat(4_100_000) }];
+  await f.request(span);
+  await f.callTool("projection_scope", { action: "open", goal: "explore fixture" });
+  assert.match(await f.callTool("projection_scope", { action: "close", result: "found 3 entries" }), /Collapsed 3 tool results/);
+  const out = await f.request(span);
+  const first = out.find((message) => message.role === "toolResult" && message.toolCallId === "scope-read-0");
+  assert.match(first.content[0].text, /folded to note: "scope "explore fixture": found 3 entries"/);
+  assert.ok(first.content[0].text.length < 500, "the oversized original cannot evict the active fold note");
+});
+
+test("a pending fold does not commit when the cache-cost gate blocks a batch advance", async () => {
+  const f = await fixture();
+  f.ctx.getContextUsage = () => ({ tokens: 4_000, contextWindow: 16_000, percent: 25 });
+  await f.context("projection apply");
+  await f.request();
+  await f.emit("message_end", { message: { role: "assistant", content: [],
+    usage: { input: 1_000, cacheRead: 8_000, cacheWrite: 0, output: 100, totalTokens: 9_100 } } });
+  await f.callTool("projection_fold", { target: "read fixture31", note: "must stay pending" });
+  const grown = [...f.input,
+    ...Array.from({ length: 24 }, (_, i) => ({ role: "user", content: [{ type: "text", text: `extra ${i}` }], timestamp: 0 })),
+    { role: "user", content: [{ type: "text", text: "z".repeat(400_000) }], timestamp: 0 },
+  ];
+  const out = await f.request(grown);
+  const folded = out.find((message) => message.role === "toolResult" && message.toolCallId === "c31");
+  assert.ok(folded.content[0].text.includes("Old output"), "the gated request does not commit the fold");
+  assert.match(await f.callTool("projection_state", {}), /\[fold pending\]/);
+});
+
+test("the inspector separates commands and reports gauge, fold, scope, and note state", async () => {
+  const f = await fixture();
+  await f.context("gauge on");
+  await f.context();
+  const inspector = f.previews.at(-1);
+  assert.match(inspector, /\/context projection apply\|report\|off\|preview\|commit\|pin\|unpin/);
+  assert.match(inspector, /\/context gauge on\|off/);
+  assert.match(inspector, /Gauge: on\./);
+  await f.request();
+  await f.callTool("projection_note", { action: "add", kind: "fact", text: "note" });
+  await f.callTool("projection_scope", { action: "open", goal: "explore" });
+  await f.callTool("projection_fold", { target: "read fixture31", note: "pending" });
+  await f.context();
+  const next = f.previews.at(-1);
+  assert.match(next, /Pending folds: 1/);
+  assert.match(next, /Open scopes: "explore"/);
+  assert.match(next, /Working notes: 1/);
+});

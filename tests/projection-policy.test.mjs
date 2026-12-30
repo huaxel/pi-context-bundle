@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_POLICY, ELISION_MARKER, elideResult, estimateTokens,
-  horizonCut, imageTokens, projectMessages, projectionEconomics, shouldAdvance,
+  horizonCut, imageTokens, pathTarget, projectMessages, projectionEconomics, shouldAdvance,
   toolKey, truncateArgs, turnIndexByMessage,
 } from "../projection-policy.ts";
 
@@ -660,4 +660,11 @@ test("a single long line that mentions a failure still shrinks", () => {
   assert.ok(elided !== null);
   assert.ok(elided.text.length < text.length, "elision never grows a result");
   assert.ok(elided.text.length <= DEFAULT_POLICY.resultHeadChars + DEFAULT_POLICY.resultTailChars + 400);
+});
+
+
+test("path keys normalize ./ prefixes and Windows separators", () => {
+  assert.equal(toolKey("read", { path: "./src/app.ts" }), toolKey("read", { path: "src/app.ts" }));
+  assert.equal(toolKey("read", { path: "src\\app.ts" }), toolKey("read", { path: "src/app.ts" }));
+  assert.equal(pathTarget({ path: ".\\src\\app.ts" }), "src/app.ts");
 });

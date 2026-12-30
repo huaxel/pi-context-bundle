@@ -118,13 +118,14 @@ async function streamEntries(
   size: number,
   checkpoint: Checkpoint,
   signal: AbortSignal | undefined,
-  onEntry: (entry: RecordData) => void,
+  onEntry: (entry: RecordData) => boolean | void,
 ) {
   let header = false;
+  let stopped = false;
   let fragments: string[] = [];
   let lines = 0;
   const consume = (line: string) => {
-    if (!line.trim()) return;
+    if (stopped || !line.trim()) return;
     let entry: RecordData | undefined;
     try {
       entry = record(JSON.parse(line));
@@ -138,12 +139,12 @@ async function streamEntries(
       }
       return;
     }
-    if (entry) onEntry(entry);
+    if (entry && onEntry(entry) === false) stopped = true;
   };
   const decoder = new StringDecoder("utf8");
   const buffer = Buffer.allocUnsafe(1 << 20);
   let position = 0;
-  while (position < size) {
+  while (position < size && !stopped) {
     signal?.throwIfAborted();
     const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position);
     signal?.throwIfAborted();
@@ -154,20 +155,24 @@ async function streamEntries(
     const parts = decoder.write(buffer.subarray(0, bytesRead)).split("\n");
     const tail = parts.pop();
     for (let line of parts) {
+      if (stopped) break;
       if (fragments.length) {
         fragments.push(line);
         line = fragments.join("");
         fragments = [];
       }
       consume(line);
+      if (stopped) break;
       if (++lines >= YIELD_EVERY) {
         lines = 0;
         await new Promise((resume) => setImmediate(resume));
         signal?.throwIfAborted();
       }
     }
+    if (stopped) break;
     if (tail) fragments.push(tail);
   }
+  if (stopped) return;
   const tail = decoder.end();
   if (tail) fragments.push(tail);
   if (fragments.length) consume(fragments.join(""));
@@ -260,7 +265,10 @@ async function readMatchedBlock(
     if (!message) return;
     const blocks = Array.isArray(message.content) ? message.content : [{ type: "text", text: message.content }];
     const block = record(blocks[blockIndex]);
-    if (block?.type === "text" && typeof block.text === "string") text = block.text;
+    if (block?.type === "text" && typeof block.text === "string") {
+      text = block.text;
+      return false;
+    }
   });
   return text;
 }
@@ -292,9 +300,24 @@ type SearchResult =
   | { ok: true; matches: ParentMatch[]; omitted: boolean; parentSessionId: string }
   | { ok: false; reason: string };
 
-async function search(ctx: ExtensionContext, query: string, signal?: AbortSignal): Promise<SearchResult> {
-  const found = await withParent(ctx, signal,
-    (handle, size, checkpoint) => findMatches(handle, size, checkpoint, query, signal));
+interface LookupCache {
+  search?: { key: string; matches: ParentMatch[]; omitted: boolean };
+  expand?: { key: string; match: ParentMatch; full: string; matches: ParentMatch[] };
+}
+
+function lookupKey(ctx: ExtensionContext, checkpoint: Checkpoint, size: number, query: string, candidate?: number) {
+  return [ctx.sessionManager.getSessionFile() ?? "", checkpoint.sessionId, checkpoint.leaf, size, query, candidate ?? ""]
+    .join("\0");
+}
+
+async function search(ctx: ExtensionContext, query: string, signal: AbortSignal | undefined, cache: LookupCache): Promise<SearchResult> {
+  const found = await withParent(ctx, signal, async (handle, size, checkpoint) => {
+    const key = lookupKey(ctx, checkpoint, size, query);
+    if (cache.search?.key === key) return { matches: cache.search.matches, omitted: cache.search.omitted };
+    const value = await findMatches(handle, size, checkpoint, query, signal);
+    cache.search = { key, ...value };
+    return value;
+  });
   return found.ok ? { ok: true, ...found.value, parentSessionId: found.parentSessionId } : found;
 }
 
@@ -306,14 +329,24 @@ async function expandMatch(
   ctx: ExtensionContext,
   query: string,
   candidate: number,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  cache: LookupCache,
 ): Promise<ExpandResult> {
   const found = await withParent(ctx, signal, async (handle, size, checkpoint) => {
-    const matched = await findMatches(handle, size, checkpoint, query, signal);
+    const key = lookupKey(ctx, checkpoint, size, query, candidate);
+    if (cache.expand?.key === key) {
+      return { kind: "found" as const, match: cache.expand.match, full: cache.expand.full, matches: cache.expand.matches };
+    }
+    const searchKey = lookupKey(ctx, checkpoint, size, query);
+    const matched = cache.search?.key === searchKey
+      ? { matches: cache.search.matches, omitted: cache.search.omitted }
+      : await findMatches(handle, size, checkpoint, query, signal);
+    cache.search = { key: searchKey, ...matched };
     const match = matched.matches[candidate - 1];
     if (!match) return { kind: "missing" as const, count: matched.matches.length };
     const full = await readMatchedBlock(handle, size, checkpoint, match.entryId, match.blockIndex, signal);
     if (full === undefined) return { kind: "missing" as const, count: matched.matches.length };
+    cache.expand = { key, match, full, matches: matched.matches };
     return { kind: "found" as const, match, full, matches: matched.matches };
   });
   if (!found.ok) return found;
@@ -329,8 +362,10 @@ async function expandMatch(
 
 export default function parentContext(pi: ExtensionAPI) {
   let revision = 0;
-  pi.on("session_shutdown", () => { revision++; });
-  pi.on("session_tree", () => { revision++; });
+  const cache: LookupCache = {};
+  const clearCache = () => { cache.search = undefined; cache.expand = undefined; };
+  pi.on("session_shutdown", () => { revision++; clearCache(); });
+  pi.on("session_tree", () => { revision++; clearCache(); });
 
   pi.registerTool({
     name: "parent_lookup",
@@ -363,7 +398,7 @@ export default function parentContext(pi: ExtensionAPI) {
       }
       try {
         if (candidate === undefined) {
-          const found = await search(ctx, params.query, signal);
+          const found = await search(ctx, params.query, signal, cache);
           if (!found.ok) return { content: [{ type: "text", text: `Parent lookup unavailable. ${found.reason}` }], details: {} };
           if (found.matches.length === 0) {
             return { content: [{ type: "text", text: `No match for ${JSON.stringify(params.query)} on the branch this session replaced. Try a more specific phrase.` }], details: {} };
@@ -376,7 +411,7 @@ export default function parentContext(pi: ExtensionAPI) {
             details: { parentSessionId: found.parentSessionId },
           };
         }
-        const found = await expandMatch(ctx, params.query, candidate, signal);
+        const found = await expandMatch(ctx, params.query, candidate, signal, cache);
         if (!found.ok) {
           if (found.reason === "candidate") {
             const count = found.count ?? 0;
@@ -427,7 +462,7 @@ export default function parentContext(pi: ExtensionAPI) {
         return;
       }
       try {
-        const found = await search(ctx, query);
+        const found = await search(ctx, query, undefined, cache);
         if (before !== revision || (child && ctx.sessionManager.getSessionFile() !== child)) return;
         if (!found.ok) {
           ctx.ui.notify("No searchable restart parent on this branch.", "info");
