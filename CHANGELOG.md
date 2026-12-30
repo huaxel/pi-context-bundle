@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
 - **Projection safety guards**: `projection_fold` and `projection_scope` are
   refused on request formats or checkpoints that cannot safely rewrite an earlier
