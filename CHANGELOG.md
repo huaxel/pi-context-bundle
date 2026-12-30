@@ -7,6 +7,13 @@
   request hook. Set `PI_CONTEXT_PROJECTION=1` before starting Pi to load request
   projection. The real-session replay found the production gate idle and forced
   pressure projection evidence-losing and costlier.
+- **No uncached gate relaxation**: two responses without cache reads no longer
+  disable the catalog cache-cost gate. The offline replay showed that relaxed
+  path trimming old evidence for little gain.
+- **No automatic pressure bypass**: crossing 65% context usage no longer
+  disables the cache-cost gate for projection elision. Explicit model folds and
+  scopes still commit under pressure, and the replay pressure arm now uses a
+  test-only gate override.
 
 ## 0.4.1
 

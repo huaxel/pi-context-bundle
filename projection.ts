@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import {
   DEFAULT_POLICY, ELISION_MARKER, PROJECTABLE_APIS, describeTarget, estimateTokens,
   isPinnedTarget, projectMessages, projectionEconomics, PROJECTION_NOTICE, toolKey,
-  type ArchivedResult, type ElidedItem, type ProjectionMode, type ProjectionReport,
+  type ArchivedResult, type ElidedItem, type ProjectionMode, type ProjectionPolicy, type ProjectionReport,
 } from "./projection-policy.ts";
 import { activeCompaction, hasExplicitFidelity, isNativeCodexCheckpoint } from "./transparent-compact.ts";
 
@@ -73,7 +73,7 @@ function protectedCheckpoint(ctx: ExtensionContext): boolean {
     && (isNativeCodexCheckpoint(compaction.checkpoint) || hasExplicitFidelity(compaction));
 }
 
-export default function projection(pi: ExtensionAPI) {
+export default function projection(pi: ExtensionAPI, options: { policy?: Partial<ProjectionPolicy> } = {}) {
   let mode: ProjectionMode = "report";
   let last: { report: ProjectionReport; applied: boolean; netSavings: number } | undefined;
   let blocked: string | undefined;
@@ -163,7 +163,6 @@ export default function projection(pi: ExtensionAPI) {
     if (observed.gated > 0) parts.push(`${observed.gated} gated`);
     if (observed.refetched > 0) parts.push(`${observed.refetched} refetched`);
     if (share !== undefined) parts.push(`cache read ${share}% of prompt tokens over ${observed.responses} responses`);
-    if (cachingObserved() === "none") parts.push("no cache observed, gate relaxed");
     return parts.length ? [`Session: ${parts.join(" · ")}.`] : [];
   }
 
@@ -302,21 +301,6 @@ export default function projection(pi: ExtensionAPI) {
       : "original is no longer cached; re-read it if needed";
     return `${ELISION_MARKER} folded to note: "${fold.note}" `
       + `(original ${fold.textLength} chars; ${restore})`;
-  }
-
-  /**
-   * Provider caching evidence from this session's observed responses. Catalog
-   * price ratios are only meaningful when the provider actually serves cached
-   * prefixes; two responses with no cache reads or writes mean this session is
-   * billed at flat input, where rewriting the prefix carries no cache penalty.
-   */
-  function cachingObserved(): "unknown" | "none" | "warm" {
-    if (observed.responses < 2) return "unknown";
-    const prompt = observed.input + observed.cacheRead + observed.cacheWrite;
-    if (prompt <= 0) return "unknown";
-    if (observed.cacheRead > 0) return "warm";
-    if (observed.cacheWrite > 0) return "unknown";
-    return "none";
   }
 
   function pendingFoldCount(): number {
@@ -601,10 +585,8 @@ export default function projection(pi: ExtensionAPI) {
       return untouched() ? undefined : { messages: finish(messages) };
     }
     const policy = {
-      ...DEFAULT_POLICY, mode,
+      ...DEFAULT_POLICY, ...options.policy, mode,
       economics: projectionEconomics(ctx.model?.cost),
-      gate: cachingObserved() !== "none"
-        && !(typeof usage?.percent === "number" && usage.percent >= DEFAULT_POLICY.pressureBypassPercent),
     };
     const conversation = messages.filter((message) => message.role !== "system");
     // A repeat already present in an earlier request cannot be a reaction to

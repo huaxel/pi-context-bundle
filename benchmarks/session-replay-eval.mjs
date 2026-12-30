@@ -404,6 +404,7 @@ const record = (row) => writeSync(fd, `${JSON.stringify(row)}\n`);
 record({
   experiment: "session-replay-v1", provider: model.provider, model: model.id, rates,
   reservation, steps, budget, arms: armNames, recovery: values.recovery,
+  maxMessages, maxTokens, outputTokens: outputLimit, probes: probeCount, limit, skip,
   traces: scenarios.map(({ trace, messageCount, probes }) => ({ trace, messageCount, probes })),
 });
 

@@ -1,15 +1,14 @@
 import projection from "../projection.ts";
 
-export const BUILTIN_ARMS = ["full", "report", "apply", "apply-relaxed", "apply-legacy", "pressure"];
-export const OFFLINE_ARMS = ["full", "report", "apply", "apply-relaxed", "apply-legacy", "pressure"];
+export const BUILTIN_ARMS = ["full", "report", "apply", "apply-legacy", "pressure"];
+export const OFFLINE_ARMS = ["full", "report", "apply", "apply-legacy", "pressure"];
 export const PAID_ARMS = ["full", "apply", "pressure"];
 
 /**
  * One arm around the real projection hook. `apply` uses the model's catalog
- * cost metadata (the production-shaped gate); `apply-relaxed` primes the gate
- * with two uncached responses, the state where it stops throttling horizon
- * moves; `apply-legacy` omits cost metadata to reproduce the default-ratio
- * gate; `pressure` raises synthetic usage above the bypass threshold.
+ * cost metadata (the production-shaped gate); `apply-legacy` omits cost
+ * metadata to reproduce the default-ratio gate; `pressure` raises synthetic
+ * usage above the bypass threshold.
  */
 export function createArm(name, model, catalogCost, { baselinePercent = 40, pressurePercent = 80 } = {}) {
   if (!BUILTIN_ARMS.includes(name)) throw new Error(`unknown arm: ${name}`);
@@ -20,7 +19,7 @@ export function createArm(name, model, catalogCost, { baselinePercent = 40, pres
   const runtime = projection({
     on: (event, handler) => handlers.set(event, handler),
     registerTool() {},
-  });
+  }, name === "pressure" ? { policy: { gate: false } } : undefined);
   runtime.setMode(name === "report" ? "report" : "apply");
   const hook = handlers.get("context_with_system");
   const messageEnd = handlers.get("message_end");
@@ -43,14 +42,6 @@ export function createArm(name, model, catalogCost, { baselinePercent = 40, pres
       role: "assistant",
       usage: { input: Math.max(0, total - read - write), cacheRead: read, cacheWrite: write },
     } });
-  }
-  if (name === "apply-relaxed") {
-    hook({ messages: [
-      { role: "system", content: "prime" },
-      { role: "user", content: [{ type: "text", text: "prime" }] },
-    ] }, ctx);
-    observe({ input_tokens: 1000, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 } });
-    observe({ input_tokens: 1000, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 } });
   }
   return {
     name,

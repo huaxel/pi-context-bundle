@@ -23,7 +23,8 @@ async function fixture({ outputChars = 8000 } = {}) {
   const previews = [];
   const notices = [];
   const ctx = {
-    mode: "tui", model: { api: "openai-completions", contextWindow: 16_000 }, sessionManager: sm,
+    mode: "tui", model: { api: "openai-completions", contextWindow: 16_000,
+      cost: { input: 2, output: 8, cacheRead: 0.5, cacheWrite: 0 } }, sessionManager: sm,
     getContextUsage: () => ({ tokens: 12_000, contextWindow: 16_000, percent: 75 }),
     ui: { notify(message) { notices.push(message); }, setStatus() {}, async editor(_title, draft) { previews.push(draft); } },
   };
@@ -93,7 +94,8 @@ test("one inspector reports, applies, and turns projection off without editing h
 test("Responses projection preserves signed reasoning and emits exactly one result per replayed call", async () => {
   const f = await fixture();
   const model = { api: "openai-responses", provider: "openai", id: "responses-fixture",
-    input: ["text"], reasoning: true, contextWindow: 16_000 };
+    input: ["text"], reasoning: true, contextWindow: 16_000,
+    cost: { input: 2, output: 8, cacheRead: 0.5, cacheWrite: 0 } };
   f.ctx.model = model;
   const input = structuredClone(f.input);
   const saved = structuredClone(f.sm.getEntries());
@@ -124,7 +126,8 @@ test("Responses projection preserves signed reasoning and emits exactly one resu
 test("Chat Completions projection keeps reasoning required for tool replay", async () => {
   const f = await fixture();
   const model = { api: "openai-completions", provider: "deepseek", id: "deepseek-flash",
-    input: ["text"], reasoning: true, contextWindow: 16_000 };
+    input: ["text"], reasoning: true, contextWindow: 16_000,
+    cost: { input: 2, output: 8, cacheRead: 0.5, cacheWrite: 0 } };
   f.ctx.model = model;
   const input = structuredClone(f.input);
   const assistant = input[2];
@@ -213,7 +216,7 @@ test("refetch backoff reacts only to calls first seen after their target was eli
   assert.match(f.previews.at(-1), /Session: [\s\S]*1 refetched/, "a re-fetch is counted once per target");
 });
 
-test("the request gate follows active model pricing without changing pressure or report semantics", async () => {
+test("the request gate follows active model pricing without a pressure override", async () => {
   const f = await fixture();
   let percent = 40;
   f.ctx.getContextUsage = () => ({ tokens: 160 * percent, contextWindow: 16_000, percent });
@@ -225,8 +228,8 @@ test("the request gate follows active model pricing without changing pressure or
 
   await f.context("projection apply");
   assert.equal(await f.request(), f.input);
-  percent = 65;
-  assert.notEqual(await f.request(), f.input, "window pressure still bypasses the price gate");
+  percent = 80;
+  assert.equal(await f.request(), f.input, "window pressure does not bypass the price gate");
 
   percent = 40;
   f.ctx.model.cost = { input: 2, output: 8, cacheRead: 0.5, cacheWrite: 0 };
@@ -234,8 +237,9 @@ test("the request gate follows active model pricing without changing pressure or
   assert.notEqual(await f.request(), f.input, "the same history is economical at the newly selected rates");
 });
 
-test("the gate relaxes when observed responses show no prompt caching", async () => {
+test("the gate stays closed when observed responses show no prompt caching", async () => {
   const f = await fixture();
+  f.ctx.model.cost = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 };
   f.ctx.getContextUsage = () => ({ tokens: 4_000, contextWindow: 16_000, percent: 25 });
   await f.context("projection apply");
   assert.equal(await f.request(), f.input, "catalog prices gate before any evidence");
@@ -244,10 +248,11 @@ test("the gate relaxes when observed responses show no prompt caching", async ()
   await f.emit("message_end", { message: uncached });
   await f.emit("message_end", { message: uncached });
   await f.context();
-  assert.match(f.previews.at(-1), /no cache observed, gate relaxed/);
-  assert.notEqual(await f.request(), f.input, "without caching a prefix rewrite carries no cache penalty");
+  assert.doesNotMatch(f.previews.at(-1), /gate relaxed/);
+  assert.equal(await f.request(), f.input, "uncached observations do not relax the catalog gate");
 
   const warm = await fixture();
+  warm.ctx.model.cost = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 };
   warm.ctx.getContextUsage = () => ({ tokens: 4_000, contextWindow: 16_000, percent: 25 });
   await warm.context("projection apply");
   await warm.request();
@@ -768,6 +773,7 @@ test("a folded result survives recovery-archive eviction", async () => {
 
 test("a pending fold does not commit when the cache-cost gate blocks a batch advance", async () => {
   const f = await fixture();
+  f.ctx.model.cost = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 };
   f.ctx.getContextUsage = () => ({ tokens: 4_000, contextWindow: 16_000, percent: 25 });
   await f.context("projection apply");
   await f.request();

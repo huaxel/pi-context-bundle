@@ -117,11 +117,8 @@ responses observed, estimated tokens actually trimmed, gate skips, re-fetches,
 and the share of prompt tokens the provider served from cache. Those counters
 are for judging whether apply mode is safe here. They live in memory only and
 are cleared when the session or mode changes; projection still writes no logs.
-They also calibrate the cache-cost gate: after two observed responses with prompt token usage but no
-cache reads or writes, the gate treats this provider as uncached and stops
-throttling horizon moves until cache reads appear (`/context` shows
-`no cache observed, gate relaxed`). With fewer responses or a warm cache, the
-catalog price ratios still decide.
+The catalog price ratios always decide whether a horizon move is worth its
+prefix rewrite; observed responses do not relax that gate.
 
 Use `/context projection pin <target>` to protect an old source you expect to
 need, such as part of a file path, URL, or command. A pin matches any old tool
@@ -213,7 +210,7 @@ prices. It treats a cache rewrite as at least ordinary input cost and uses the
 cheapest relative reads and most expensive relative writes across catalog tiers.
 Missing or invalid prices fall back to the default heuristic (10% reads and
 125% writes relative to ordinary input). The gate does not predict actual cache
-hits or retention surcharges, and the 65% context-pressure override still applies.
+hits or retention surcharges. There is no automatic context-pressure override; explicit folds still commit under pressure.
 Projection only handles OpenAI Completions, OpenAI Responses, Codex Responses,
 and Azure OpenAI Responses. Anthropic Messages stays excluded on purpose: on
 models with preserved thinking the API binds each thinking-block signature to

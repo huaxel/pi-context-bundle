@@ -96,8 +96,7 @@ test("pressure arm can elide old tool results while catalog-gated apply keeps th
   const shaped = [{ role: "system", content: "Replay instructions." }, ...messages];
   const catalog = createArm("apply", model, cost).transform(shaped);
   assert.equal(catalog.changed, false);
-  const relaxed = createArm("apply-relaxed", model, cost).transform(shaped);
-  assert.equal(relaxed.changed, true);
+  assert.throws(() => createArm("apply-relaxed", model, cost), /unknown arm/);
   const pressured = createArm("pressure", model, cost).transform(shaped);
   assert.equal(pressured.changed, true);
   assert.ok(JSON.stringify(pressured.messages).includes(ELISION_MARKER));
