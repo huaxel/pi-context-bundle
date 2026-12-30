@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Projection safety guards**: `projection_fold` and `projection_scope` are
+  refused on request formats or checkpoints that cannot safely rewrite an earlier
+  result and in `off` mode; pending folds no longer commit when the cache-cost
+  gate blocks a batch advance.
+- **Fold state separated from recovery cache**: active fold notes survive
+  recovery-archive eviction, oversized scoped results keep their fold note, and
+  unfolding a fold-only result clears it from state.
+- **Parent lookup and release checks**: `parent_lookup` pagination reuses the
+  expanded block and stops scanning early; path keys normalize `./` and Windows
+  separators; release-note checks skip already-tagged versions.
+
 ## 0.4.0
 
 - **Refold cache fix**: refolding an already-committed fold now keeps its active
