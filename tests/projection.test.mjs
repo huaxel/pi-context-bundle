@@ -12,6 +12,9 @@ const { convertMessages: convertCompletionsMessages } = await import(new URL("./
 const { encodeThinkingSignature } = await import(new URL("./api/openai-completions-reasoning.js", ai));
 const path = fileURLToPath(new URL("../index.ts", import.meta.url));
 
+// These tests exercise the optional request-projection extension.
+process.env.PI_CONTEXT_PROJECTION = "1";
+
 async function fixture({ outputChars = 8000 } = {}) {
   const { extensions: [bundle], errors, runtime } = await loadExtensions([path], process.cwd());
   assert.deepEqual(errors, []);

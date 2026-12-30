@@ -494,7 +494,9 @@ export default function (pi: ExtensionAPI, requestProjection?: ReturnType<typeof
             : target ? "That target is not pinned." : "No pinned targets to clear.", "info");
           return;
         }
-        ctx.ui.notify("Usage: /context [projection apply|report|off|preview|commit|pin <target>|unpin [target]] [gauge on|off]", "info");
+        ctx.ui.notify(requestProjection
+          ? "Usage: /context [projection apply|report|off|preview|commit|pin <target>|unpin [target]] [gauge on|off]"
+          : "Usage: /context [projection ...] is unavailable because request projection is not loaded. Set PI_CONTEXT_PROJECTION=1 before starting Pi to enable it.", "info");
         return;
       }
       const sm = ctx.sessionManager;

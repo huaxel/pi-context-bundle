@@ -217,3 +217,52 @@ node benchmarks/summarize-projection-eval.mjs candidates-luna.jsonl candidates-t
 Candidates answered all 12 repeated-heading and distant-evidence cases, where the previous fixed-excerpt cohort got 0/12. Those cohorts have the same case families but different fixture variants, so that comparison is descriptive, not paired. In the new matched comparison against full-log recovery, candidates gained two repeated-heading cases and lost one two-source alias case, all on Luna. Luna still missed every two-source alias case with candidates; Terra got both. The six successful expansions were in the distant-evidence cases. Candidates cut total restored bytes from 86,161 to 11,277, but still used about 5% more total input tokens than full-log recovery across both models because of additional turns.
 
 About **$0.90** metered for this round, **$32.62** across the study. Raw results are in the `candidates/` subdirectory of the local run directory above. The bounded preview/expand pattern is promising for recoverable passages, but model-selected source names remain a failure point. Do not treat it as a general recovery replacement or change the report-only default on this evidence.
+
+## Real-session replay evaluation
+
+`session-replay-eval.mjs` compares context-management arms on your own Pi session transcripts instead of synthetic fixtures. It is designed to answer the open question left above: long, tool-heavy, warm-cache retention when the important evidence was not known in advance.
+
+How a trace is built:
+- Reads the active branch from `~/.pi/agent/sessions` (or `--session <path>`); compaction checkpoints, thinking blocks, images, and `bashExecution` entries are not replayed.
+- Keeps a bounded tail (`--max-messages`, `--max-tokens`) aligned to a user turn.
+- Finds old `key=value` or JSON pairs in tool results that occur only once in the trace and sit before the projection horizon. A probe shows the masked line with `[VALUE]` and asks for the exact value, so the answer itself never appears in the prompt.
+- Replays every arm on identical history with a neutral teacher-forced ACK, a per-arm cache key and system nonce, and one exact-answer request per step. Probe steps are followed by deterministic ACK filler steps when `--steps` exceeds the number of probes.
+
+Arms: `full` (control), `report` (extension in report mode; offline wire-equivalence check), `apply` (production-shaped catalog gate), `apply-relaxed` (gate primed with two uncached responses, the state where it stops throttling horizon moves), `apply-legacy` (default-ratio gate), and `pressure` (synthetic 80% usage, bypassing the gate). In a paid run, each API response's usage is fed back to the arm's `message_end` handler so the live cache gate sees the same evidence it would see in Pi.
+
+```sh
+node benchmarks/session-replay-eval.mjs --limit 4 --max-tokens 16000
+node benchmarks/session-replay-eval.mjs --limit 2 --steps 4 --budget 5 --run session-replay.jsonl --allow-session-content
+node benchmarks/session-replay-eval.mjs --summarize session-replay.jsonl
+
+# or use a configured Pi provider with an OpenAI Responses model, static api_key credential, and cost metadata
+node benchmarks/session-replay-eval.mjs --provider opencode-go --model gpt-6-luna \
+  --limit 20 --steps 4 --max-tokens 24000 --budget 5 --run session-replay.jsonl --allow-session-content
+```
+
+`--provider openai` uses `OPENAI_API_KEY`. Other providers read the model entry (API, base URL, cost) from `~/.pi/agent/models-store.json` and a static `api_key` credential from `~/.pi/agent/auth.json`; OAuth-only providers are rejected. For providers absent from that store (for example custom extensions), pass the wire explicitly:
+
+```sh
+node benchmarks/session-replay-eval.mjs --provider tarka --model deepseek-v4.1-flash \
+  --api openai-completions --base-url https://tarka.rest/v1 \
+  --input-price 0.03 --output-price 0.12 --cache-read-price 0.004 --cache-write-price 0 \
+  --limit 20 --steps 4 --max-tokens 24000 --budget 5 --run session-replay.jsonl --allow-session-content
+```
+
+Both `openai-responses` and `openai-completions` wires are supported. Credentials are used only in the request header and are never written to output files. Quota-exhausted responses fail fast instead of waiting on a multi-day `Retry-After`. `--output-tokens` sets the per-request output cap (default 512); raise it for reasoning models that otherwise return empty text.
+
+`--recovery` declares the extension's `projection_unfold` tool in every arm and simulates its execution against tool results that the projected wire omitted or shortened. Up to two recovery calls per probe are followed with the projected prefix kept fixed, and restored bytes plus matched/ambiguous outcomes are recorded. This makes the projected arm a fair test with the recovery path the real extension offers, instead of forcing it to answer `UNKNOWN`.
+
+Offline mode makes no requests. It reports deterministic probe retention, changed requests, prefix rewrites, and estimated prompt tokens per arm. `--run` sends real private session text to the selected provider, so it requires `--allow-session-content` and an explicit budget; the JSONL records contain usage, retention, exact-answer booleans, hashes, and no transcript text, expected values, or answers. Use `--summarize` to compare arms by probe correct, probe retained, UNKNOWN count, cache read share, and metered cost.
+
+Observed results (2026-12-30/31, local run directory above):
+
+- Offline, 300 real sessions and 596 probes: `report` and `apply` changed no requests and retained 596/596 probes. `apply-legacy` retained 594/596 and cut estimated prompt tokens 0.4%. `apply-relaxed` and `pressure` cut estimated prompt tokens 12.8% but retained 491/596 probes.
+- GPT-6 Luna, 40 sessions and 72 probes (`full` / `apply` / `pressure`, no recovery): exact answers were 49/72, 46/72, and 36/72. `apply` made no wire changes, so its 46 vs 49 is run-to-run noise from separate cache keys and nonces. Against `full`, `pressure` had 3 gains and 16 losses (paired sign test p=0.0044). It dropped 10 probes, where `full` answered 8/10 correctly and `pressure` answered 0/10. It cut input tokens 10.3% and cache read share from 74.9% to 67.5%, but raised metered cost 9.3% ($0.135 vs $0.123) because of more output and uncached input.
+- GPT-5.6 Luna, partial run stopped by a provider usage limit at 61 complete probe pairs: exact answers were 40/61 (`full`), 36/61 (`apply`), and 31/61 (`pressure`). `pressure` had 4 gains and 13 losses (p=0.049), dropped 10 probes, cut input tokens 11.2%, and raised metered cost 5.9%. Treat this as a partial sample, not a finished cohort.
+- DeepSeek V4.1 Flash via Tarka, 8 sessions and 13 probes with `--recovery` under the 512-token output cap: exact answers were 9/13 (`full`) and 5/13 (`pressure`), with 0 gains and 4 losses (p=0.125). Recovery matched the omitted source on 4/4 lost probes, but the model still failed to answer, and 7/13 projected probes returned empty text versus 2/13 for `full`. This run is confounded by empty/truncated model responses.
+- DeepSeek V4.1 Flash via Tarka, 10 sessions and 18 probes with `--recovery --output-tokens 2048`: exact answers were 14/18 (`full`) and 11/18 (`pressure`), with 1 gain and 4 losses (p=0.375). All 3 probes lost by projection were answered correctly by `full` and 0/3 by `pressure`. Recovery matched all 3 lost probes (one ambiguous), but those projected answers were empty, so recovery did not rescue them. Projected probes returned empty text 4/18 times versus 0/18 for `full`.
+
+The consistent result is that the production `apply` gate is effectively a no-op and safe, while forced projection under pressure loses exact old evidence and does not save money once cache misses, extra output, and recovery turns are counted. Keep `report` as the default and load projection only when explicitly testing it. Recovery has not shown a win in these runs; a larger sample on a reliable model remains the next test.
+
+Limits: this tests the projection transform and per-request economics, not the full Pi runtime. Other extensions need an adapter in `session-replay-arms.mjs`. Offline retention is not answer accuracy; paid replays still use teacher-forced ACKs rather than live assistant replies, and real compaction is not exercised. Treat the output as a paired screening gate, then validate a winning arm in report mode on live sessions.

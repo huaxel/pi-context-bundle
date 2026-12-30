@@ -99,7 +99,7 @@ function scenario(trace, arm) {
   // The early per-arm nonce prevents one arm from warming the other's prefix.
   const cacheKey = hash(`${epoch}:${model.id}:${trace}:${arm}`).slice(0, 32);
   const handlers = new Map();
-  const runtime = projection({ on: (name, handler) => handlers.set(name, handler) });
+  const runtime = projection({ on: (name, handler) => handlers.set(name, handler), registerTool() {} });
   runtime.setMode(arm === "full" ? "off" : "apply");
   const ctx = { model, getContextUsage: () => undefined, sessionManager: { getBranch: () => [] } };
   const messages = [{ role: "system", timestamp: 0,

@@ -9,6 +9,7 @@ const path = fileURLToPath(new URL("../index.ts", import.meta.url));
 
 // Pin only this process's trial configuration; nothing is written to settings.
 delete process.env.PI_CTX_PROJECTION;
+delete process.env.PI_CONTEXT_PROJECTION;
 delete process.env.MECH_COMPACT_LOOKUP_SESSION_FILE;
 
 async function run(direct) {
@@ -29,6 +30,8 @@ async function run(direct) {
   assert.equal(handlers("session_before_compact").length, 1, "one extension owns compaction");
   assert.equal(extension.tools.has("vcc_recall"), false);
   assert.equal(extension.commands.has("ctxproj"), false, "projection controls live under /context");
+  assert.equal(extension.tools.has("projection_state"), false, "request projection is opt-in");
+  assert.equal(handlers("context_with_system").length, 1, "only the compactor shapes requests by default");
   const sessionManager = SessionManager.inMemory(process.cwd());
   runtime.getSettings = () => ({ transparentCompact: { capMode: "off" } });
   runtime.appendEntry = (...args) => sessionManager.appendCustomEntry(...args);
@@ -94,4 +97,15 @@ async function run(direct) {
 
 await run(false);
 await run(true);
-console.log("context bundle: single compactor, exact recovery in both modes, reviewed restart passed");
+
+process.env.PI_CONTEXT_PROJECTION = "1";
+try {
+  const { extensions, errors } = await loadExtensions([path], process.cwd());
+  assert.deepEqual(errors, []);
+  const [extension] = extensions;
+  assert.ok(extension.tools.has("projection_state") && extension.tools.has("projection_unfold"));
+  assert.equal(extension.handlers.get("context_with_system")?.length, 2, "opt-in projection adds its request hook");
+} finally {
+  delete process.env.PI_CONTEXT_PROJECTION;
+}
+console.log("context bundle: single compactor, exact recovery in both modes, reviewed restart, opt-in projection passed");

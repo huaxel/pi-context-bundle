@@ -30,8 +30,9 @@ try {
   assert.equal(extensions.length, 1);
   const [bundle] = extensions;
   assert.equal(bundle.handlers.get("session_before_compact")?.length, 1);
-  assert.equal(bundle.handlers.get("context_with_system")?.length, 2, "compactor framing and projection both load");
+  assert.equal(bundle.handlers.get("context_with_system")?.length, 1, "projection is opt-in, only the compactor loads by default");
   assert.ok(bundle.tools.has("context_lookup") && bundle.tools.has("propose_restart") && bundle.tools.has("parent_lookup"));
+  assert.equal(bundle.tools.has("projection_state"), false, "projection tools stay out of the default surface");
   assert.ok(bundle.commands.has("restart") && bundle.commands.has("context") && bundle.commands.has("context-parent"));
   const [discover] = bundle.handlers.get("resources_discover");
   const resources = await discover({ type: "resources_discover", reason: "startup" });

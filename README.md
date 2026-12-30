@@ -1,7 +1,7 @@
 # Pi Context Bundle
 
-One extension for verbatim checkpoints, recovery, request projection, and
-user-reviewed session handoffs. Transparent Compact owns compaction and recovery; this package adds
+One extension for verbatim checkpoints, recovery, and user-reviewed session
+handoffs. Request projection is optional and off by default. Transparent Compact owns compaction and recovery; this package adds
 `/restart` and a `propose_restart` tool that can draft, but never start, a new
 session, plus local inspection (`/context`), parent-session recovery
 (`/context-parent`, `parent_lookup`), and session-scoped pinned constraints
@@ -90,7 +90,12 @@ rough retained-message counts by category, compaction checkpoints on the active
 branch, and staged handoff state. The category figures reflect the saved session
 projection after compaction and context edits, not the final provider request.
 
-### Request projection
+### Request projection (opt-in)
+
+Request projection is not loaded by default. Set `PI_CONTEXT_PROJECTION=1` before
+starting Pi to enable its request hook, five model tools, and `/context projection`
+controls. The default bundle keeps compaction, restart, parent lookup, and `/pin`
+without registering projection tools or injecting their prompt snippets.
 
 The same inspector shows the **last measured request**, separately from the saved
 conversation and compaction checkpoints. A new session starts in **report only**:
