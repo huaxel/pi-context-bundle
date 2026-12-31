@@ -1,7 +1,12 @@
 import projection from "../projection.ts";
 
-export const BUILTIN_ARMS = ["full", "report", "apply", "apply-legacy", "pressure"];
-export const OFFLINE_ARMS = ["full", "report", "apply", "apply-legacy", "pressure"];
+export const BUILTIN_ARMS = ["full", "report", "apply", "apply-legacy", "pressure", "paging"];
+export const OFFLINE_ARMS = ["full", "report", "apply", "apply-legacy", "pressure", "paging"];
+export const PAGING_MARKER = "[paged result]";
+const PAGE_PRESERVE_MESSAGES = 8;
+const PAGE_MIN_CHARS = 200;
+const PAGE_MAX_TERMS = 256;
+const GENERIC_KEYS = new Set(["id", "name", "type", "value", "path", "file", "line", "text", "content", "status", "error", "message", "data", "key", "in", "ok", "true", "false", "null"]);
 export const PAID_ARMS = ["full", "apply", "pressure"];
 
 /**
@@ -10,11 +15,108 @@ export const PAID_ARMS = ["full", "apply", "pressure"];
  * metadata to reproduce the default-ratio gate; `pressure` raises synthetic
  * usage above the bypass threshold.
  */
+function messageText(message) {
+  return (message?.content ?? []).map((block) => block.type === "text" ? block.text ?? "" : "").join("\n");
+}
+
+function resultKeys(text, { includeGeneric = false } = {}) {
+  const keys = [];
+  for (const pattern of [/"([A-Za-z_][\w.-]{1,40})"\s*:/g, /\b([A-Za-z_][\w.-]{1,40})\s*[:=]/g]) {
+    for (const match of text.matchAll(pattern)) {
+      const key = match[1];
+      if (!includeGeneric && GENERIC_KEYS.has(key.toLowerCase())) continue;
+      if (!keys.includes(key)) keys.push(key);
+    }
+  }
+  return keys;
+}
+
+function callFor(history, callId) {
+  for (const message of history) {
+    if (message.role !== "assistant") continue;
+    for (const block of message.content ?? []) {
+      if (block.type === "toolCall" && block.id === callId) return block;
+    }
+  }
+  return undefined;
+}
+
+export function pageTerms(message, call, text) {
+  const terms = new Set();
+  const add = (value) => {
+    const term = String(value ?? "").trim();
+    if (term.length < 3 || term.length > 120) return;
+    if (GENERIC_KEYS.has(term.toLowerCase())) return;
+    terms.add(term);
+  };
+  add(message.toolCallId);
+  for (const key of resultKeys(text, { includeGeneric: true })) {
+    if (!GENERIC_KEYS.has(key.toLowerCase())) {
+      if (key.length >= 3) add(key);
+      continue;
+    }
+    for (const pattern of [`"${key}":`, `${key}:`, `${key}=`, `${key} =`]) {
+      if (pattern.length >= 3) terms.add(pattern);
+    }
+  }
+  const args = call?.arguments;
+  if (args && typeof args === "object") {
+    for (const value of Object.values(args)) {
+      if (typeof value !== "string") continue;
+      add(value);
+      for (const part of value.split(/[\s/\\]+/)) {
+        if (part.length >= 5 && /[A-Za-z]/.test(part)) add(part);
+      }
+    }
+  }
+  return [...terms].slice(0, PAGE_MAX_TERMS);
+}
+
+function matchesQuery(terms, query) {
+  const haystack = query.toLowerCase();
+  return terms.some((term) => haystack.includes(term.toLowerCase()));
+}
+
+function createPagingArm(name) {
+  const faulted = new Set();
+  return {
+    name,
+    observe() {},
+    transform(messages) {
+      const latest = messages.at(-1);
+      const query = latest?.role === "user" ? messageText(latest) : "";
+      const cutoff = messages.length - PAGE_PRESERVE_MESSAGES;
+      let paged = 0;
+      let faults = 0;
+      const output = messages.map((message, index) => {
+        if (message.role !== "toolResult" || index >= cutoff) return message;
+        const text = messageText(message);
+        if (text.length < PAGE_MIN_CHARS) return message;
+        const callId = String(message.toolCallId ?? `page-${index}`);
+        const call = callFor(messages, callId);
+        const terms = pageTerms({ ...message, toolCallId: callId }, call, text);
+        if (!faulted.has(callId) && matchesQuery(terms, query)) {
+          faulted.add(callId);
+          faults += 1;
+        }
+        if (faulted.has(callId)) return message;
+        const keys = resultKeys(text).slice(0, 8);
+        const args = call?.arguments && typeof call.arguments === "object" ? JSON.stringify(call.arguments).slice(0, 120) : "";
+        const placeholder = `${PAGING_MARKER} ${callId}: ${message.toolName}${args ? ` ${args}` : ""}${keys.length ? ` keys=${keys.join(",")}` : ""}`;
+        paged += 1;
+        return { ...message, content: [{ type: "text", text: placeholder }] };
+      });
+      return { messages: output, changed: paged > 0, paged, faults };
+    },
+  };
+}
+
 export function createArm(name, model, catalogCost, { baselinePercent = 40, pressurePercent = 80 } = {}) {
   if (!BUILTIN_ARMS.includes(name)) throw new Error(`unknown arm: ${name}`);
   if (name === "full") {
     return { name, transform: (messages) => ({ messages, changed: false }), observe() {} };
   }
+  if (name === "paging") return createPagingArm(name);
   const handlers = new Map();
   const runtime = projection({
     on: (event, handler) => handlers.set(event, handler),

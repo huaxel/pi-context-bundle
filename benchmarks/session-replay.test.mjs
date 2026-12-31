@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { activeBranchEntries, addUsage, normalizeMessage, normalizeTarget, probeQuestion, recoverableResults, resolveRecovery, selectProbes, sessionMessages, trimToBudget } from "./session-replay.mjs";
-import { createArm } from "./session-replay-arms.mjs";
+import { createArm, PAGING_MARKER } from "./session-replay-arms.mjs";
 import { ELISION_MARKER } from "../projection-policy.ts";
 
 const text = (value) => ({ type: "text", text: value });
@@ -100,6 +100,33 @@ test("pressure arm can elide old tool results while catalog-gated apply keeps th
   const pressured = createArm("pressure", model, cost).transform(shaped);
   assert.equal(pressured.changed, true);
   assert.ok(JSON.stringify(pressured.messages).includes(ELISION_MARKER));
+});
+
+test("paging arm evicts old tool results and faults them back in on query terms", () => {
+  const model = { api: "openai-responses", provider: "openai", id: "gpt-6.2-sol", input: ["text"] };
+  const cost = { input: 2, cacheRead: 0.1, output: 10, cacheWrite: 2.5 };
+  const value = "build-2026-abcdef";
+  const filler = Array.from({ length: 8 }, (_, i) => [user(`filler ${i}`), assistant(`ok ${i}`)]).flat();
+  const base = [
+    user("read the build file"),
+    { role: "assistant", content: [{ type: "toolCall", id: "call_build", name: "read",
+      arguments: { path: "reports/build.txt" } }], timestamp: 0, api: model.api, provider: model.provider,
+      model: model.id, stopReason: "toolUse" },
+    toolResult(`"buildToken": "${value}"\n` + "x".repeat(300), "call_build"),
+    ...filler,
+  ];
+  const cold = createArm("paging", model, cost);
+  const evicted = cold.transform([...base, user("What is the weather today?")]);
+  assert.equal(evicted.changed, true);
+  assert.ok(evicted.paged > 0);
+  assert.ok(JSON.stringify(evicted.messages).includes(PAGING_MARKER));
+  assert.ok(!JSON.stringify(evicted.messages).includes(value));
+
+  const warm = createArm("paging", model, cost);
+  const faulted = warm.transform([...base, user("What was the buildToken value?")]);
+  assert.equal(faulted.faults, 1);
+  assert.ok(JSON.stringify(faulted.messages).includes(value), "query term faults the page back in");
+  assert.ok(!JSON.stringify(faulted.messages).includes(PAGING_MARKER));
 });
 
 test("recoverableResults collects only results missing from the projected wire", () => {

@@ -112,6 +112,8 @@ function summarizeRun(path) {
       "cache read %": input > 0 ? Math.round((read / input) * 100) : 0,
       usd: Number(cost.toFixed(3)),
       rewrites: armRows.filter((row) => row.step > 0 && row.prefix < row.previousItems).length,
+      "paged items": armRows.reduce((sum, row) => sum + (row.paged ?? 0), 0),
+      faults: armRows.reduce((sum, row) => sum + (row.faults ?? 0), 0),
     };
     if (header.recovery) {
       entry["recovery calls"] = armRows.reduce((sum, row) => sum + (row.recoveryCalls ?? 0), 0);
@@ -284,7 +286,7 @@ const scenarios = traces.map((trace) => {
         content: [{ type: "text", text: probe ? probeQuestion(probe) : `Reply only with ${expected}.` }],
       });
       assert.ok(!probe || !probeQuestion(probe).includes(probe.value), "probe question leaked its answer");
-      const { messages: shaped, changed } = arm.transform(history);
+      const { messages: shaped, changed, paged = 0, faults = 0 } = arm.transform(history);
       const input = model.api === "openai-responses"
         ? convertResponsesMessages(model, { messages: shaped }, new Set([model.provider]))
         : convertCompletionsMessages(model, { messages: shaped }, { supportsDeveloperRole: false });
@@ -308,7 +310,7 @@ const scenarios = traces.map((trace) => {
         }
         : { model: model.id, messages: input, max_tokens: outputLimit, stream: false, ...recoveryBody };
       requests.push({
-        step, kind: probe ? "probe" : "ack", expected, retained, elided, changed,
+        step, kind: probe ? "probe" : "ack", expected, retained, elided, paged, faults, changed,
         prefix, previousItems: previous.length, estPromptTokens, recoverable, body,
       });
       previous = items;
@@ -343,7 +345,7 @@ if (fullArm) {
 
 const offlineTable = [];
 for (const name of armNames) {
-  let probeTotal = 0, probeRetained = 0, changed = 0, rewrites = 0, estTokens = 0, firstChange, firstRewrite;
+  let probeTotal = 0, probeRetained = 0, changed = 0, rewrites = 0, estTokens = 0, pagedItems = 0, faults = 0, firstChange, firstRewrite;
   for (const scenario of scenarios) {
     for (const row of scenario.arms[name]) {
       if (row.kind === "probe") {
@@ -359,6 +361,8 @@ for (const name of armNames) {
         if (firstRewrite === undefined) firstRewrite = row.step + 1;
       }
       estTokens += row.estPromptTokens;
+      pagedItems += row.paged ?? 0;
+      faults += row.faults ?? 0;
     }
   }
   const baselineName = armNames.includes("full") ? "full" : armNames[0];
@@ -374,6 +378,8 @@ for (const name of armNames) {
     "first change": firstChange ?? "-",
     rewrites,
     "first rewrite": firstRewrite ?? "-",
+    "paged items": pagedItems,
+    faults,
     "est prompt tokens": estTokens,
     [`vs ${baselineName}`]: fullTokens > 0 ? `${(((estTokens - fullTokens) / fullTokens) * 100).toFixed(1)}%` : "-",
   });
