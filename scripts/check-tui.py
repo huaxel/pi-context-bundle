@@ -135,7 +135,7 @@ class Terminal:
 
 
 @contextmanager
-def running_pi(stage, tool_lookup=False, long_draft=False, seed_projection=False, api="openai-completions"):
+def running_pi(stage, tool_lookup=False, long_draft=False, seed_projection=False, projection=False, api="openai-completions"):
     with ThreadingHTTPServer(("127.0.0.1", 0), Stub) as server, tempfile.TemporaryDirectory() as work:
         server.stage = stage
         server.tool_lookup = tool_lookup
@@ -152,6 +152,8 @@ def running_pi(stage, tool_lookup=False, long_draft=False, seed_projection=False
         } for provider, model in (("smoke", MODEL), ("draft", DRAFT_MODEL))}}
         (profile / "models.json").write_text(json.dumps(config), encoding="utf-8")
         env = {"PATH": os.environ["PATH"], "HOME": work, "TERM": "xterm-256color", "LANG": "C.UTF-8"}
+        if projection:
+            env["PI_CONTEXT_PROJECTION"] = "1"
         cmd = [
             str(ROOT / "node_modules/.bin/pi"), "--offline", "--agent-dir", str(profile),
             "--session-dir", str(sessions), "--model", f"smoke/{MODEL}",
@@ -266,7 +268,7 @@ class RestartSmokeTest(unittest.TestCase):
             self.assert_linked_child(sessions, LONG_DRAFT)
 
     def test_staged_restart(self):
-        with running_pi(stage=True) as (tui, sessions, requests):
+        with running_pi(stage=True, projection=True) as (tui, sessions, requests):
             tui.send(b"Stage a synthetic handoff.\r")
             tui.expect("Stub parent turn complete.")
             self.assertEqual(len(requests), 2)
@@ -301,7 +303,7 @@ class RestartSmokeTest(unittest.TestCase):
 
 
     def test_projection_changes_only_the_wire_request_and_can_be_reversed(self):
-        with running_pi(stage=False, seed_projection=True) as (tui, sessions, requests):
+        with running_pi(stage=False, seed_projection=True, projection=True) as (tui, sessions, requests):
             original = next(sessions.glob("*.jsonl"))
             before = original.read_bytes()
             self.assertIn(b"PROJECTION_PRIVATE_MIDDLE_0;", before)
@@ -346,7 +348,7 @@ class RestartSmokeTest(unittest.TestCase):
             self.assertNotIn(b"[context projection]", saved)
 
     def test_responses_projection_preserves_replay_items(self):
-        with running_pi(stage=False, seed_projection=True, api="openai-responses") as (tui, sessions, requests):
+        with running_pi(stage=False, seed_projection=True, projection=True, api="openai-responses") as (tui, sessions, requests):
             original = next(sessions.glob("*.jsonl"))
             before = original.read_bytes()
 
