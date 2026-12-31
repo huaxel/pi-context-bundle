@@ -37,7 +37,18 @@ try {
   const [discover] = bundle.handlers.get("resources_discover");
   const resources = await discover({ type: "resources_discover", reason: "startup" });
   assert.match(readFileSync(resources.skillPaths[0], "utf8"), /name: context-retrieval/);
-  console.log("Packed bundle installs offline, loads one compaction handler, registers restart tooling, and resolves its recovery skill");
+
+  process.env.PI_CONTEXT_PROJECTION = "1";
+  try {
+    const opted = await loadExtensions([entry], scratch);
+    assert.deepEqual(opted.errors, []);
+    const [projectionBundle] = opted.extensions;
+    assert.ok(projectionBundle.tools.has("projection_state") && projectionBundle.tools.has("projection_unfold"));
+    assert.equal(projectionBundle.handlers.get("context_with_system")?.length, 2, "opt-in projection loads its request hook");
+  } finally {
+    delete process.env.PI_CONTEXT_PROJECTION;
+  }
+  console.log("Packed bundle installs offline, loads one compaction handler, registers restart tooling, resolves its recovery skill, and loads opt-in projection");
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

@@ -75,10 +75,10 @@ export interface ProjectionPolicy {
    */
   gate: boolean;
   /**
-   * Window pressure overrides the gate: above this % of the window, trimming
-   * happens regardless of economics, because the alternative is compaction.
+   * Above this % of the window, pending explicit model folds and scopes commit
+   * even when the cache is warm. Automatic projection does not bypass the gate.
    */
-  pressureBypassPercent: number;
+  foldPressureCommitPercent: number;
   economics: { horizonTurns: number; cacheReadRatio: number; cacheWriteRatio: number };
   /** Cap on the share of the eligible prefix that projection may remove. */
   maxSavingsFraction: number;
@@ -106,7 +106,7 @@ export const DEFAULT_POLICY: ProjectionPolicy = {
   elideSuperseded: true,
   elideStaleReads: true,
   gate: true,
-  pressureBypassPercent: 65,
+  foldPressureCommitPercent: 65,
   economics: { horizonTurns: 30, cacheReadRatio: 0.1, cacheWriteRatio: 1.25 },
   maxSavingsFraction: 0.35,
   minMessages: 8,

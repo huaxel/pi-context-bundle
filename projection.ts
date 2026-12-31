@@ -332,7 +332,7 @@ export default function projection(pi: ExtensionAPI, options: { policy?: Partial
   function shouldCommitFolds(usage: ReturnType<ExtensionContext["getContextUsage"]>): boolean {
     if (pendingFoldCount() === 0) return false;
     if (observed.responses === 0 || observed.lastCacheRead === 0) return true;
-    return typeof usage?.percent === "number" && usage.percent >= DEFAULT_POLICY.pressureBypassPercent;
+    return typeof usage?.percent === "number" && usage.percent >= DEFAULT_POLICY.foldPressureCommitPercent;
   }
 
   /**
