@@ -129,6 +129,63 @@ test("paging arm evicts old tool results and faults them back in on query terms"
   assert.ok(!JSON.stringify(faulted.messages).includes(PAGING_MARKER));
 });
 
+test("paging-once keeps the initial page set stable as the conversation grows", () => {
+  const model = { api: "openai-responses", provider: "openai", id: "gpt-6.2-sol", input: ["text"] };
+  const cost = { input: 2, cacheRead: 0.1, output: 10, cacheWrite: 2.5 };
+  const filler = Array.from({ length: 8 }, (_, i) => [user(`filler ${i}`), assistant(`ok ${i}`)]).flat();
+  const oldResult = toolResult(`"oldToken": "old-value"\n` + "x".repeat(300), "call_old");
+  const base = [
+    user("read the old file"),
+    { role: "assistant", content: [{ type: "toolCall", id: "call_old", name: "read",
+      arguments: { path: "old.txt" } }], timestamp: 0, api: model.api, provider: model.provider,
+      model: model.id, stopReason: "toolUse" },
+    oldResult,
+    ...filler,
+  ];
+  const arm = createArm("paging-once", model, cost);
+  const first = arm.transform([...base, user("What is the weather today?")]);
+  assert.equal(first.paged, 1);
+  assert.ok(!JSON.stringify(first.messages).includes("old-value"));
+  const newResult = toolResult(`"newToken": "new-value"\n` + "y".repeat(300), "call_new");
+  const grown = [
+    ...base,
+    user("What is the weather today?"),
+    assistant("ok"),
+    { role: "assistant", content: [{ type: "toolCall", id: "call_new", name: "read",
+      arguments: { path: "new.txt" } }], timestamp: 0, api: model.api, provider: model.provider,
+      model: model.id, stopReason: "toolUse" },
+    newResult,
+    ...Array.from({ length: 8 }, (_, i) => [user(`more ${i}`), assistant(`ok ${i}`)]).flat(),
+    user("What is the weather today?"),
+  ];
+  const second = arm.transform(grown);
+  const serialized = JSON.stringify(second.messages);
+  assert.ok(!serialized.includes("old-value"), "the initial page stays paged");
+  assert.ok(serialized.includes("new-value"), "newly old results are not paged after initialization");
+});
+
+test("paging-append keeps the placeholder and appends the restored page", () => {
+  const model = { api: "openai-responses", provider: "openai", id: "gpt-6.2-sol", input: ["text"] };
+  const cost = { input: 2, cacheRead: 0.1, output: 10, cacheWrite: 2.5 };
+  const value = "build-2026-abcdef";
+  const filler = Array.from({ length: 8 }, (_, i) => [user(`filler ${i}`), assistant(`ok ${i}`)]).flat();
+  const base = [
+    user("read the build file"),
+    { role: "assistant", content: [{ type: "toolCall", id: "call_build", name: "read",
+      arguments: { path: "reports/build.txt" } }], timestamp: 0, api: model.api, provider: model.provider,
+      model: model.id, stopReason: "toolUse" },
+    toolResult(`"buildToken": "${value}"\n` + "x".repeat(300), "call_build"),
+    ...filler,
+  ];
+  const arm = createArm("paging-append", model, cost);
+  const shaped = arm.transform([...base, user("What was the buildToken value?")]);
+  const serialized = JSON.stringify(shaped.messages);
+  assert.equal(shaped.faults, 1);
+  assert.ok(serialized.includes(PAGING_MARKER), "the original slot stays paged");
+  assert.ok(serialized.includes(value), "the restored page is appended");
+  assert.match(serialized, /restored page/);
+});
+
 test("recoverableResults collects only results missing from the projected wire", () => {
   const kept = "kept-result-" + "x".repeat(80);
   const elided = "elided-result-" + "y".repeat(400);

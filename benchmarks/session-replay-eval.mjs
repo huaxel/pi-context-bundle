@@ -286,7 +286,7 @@ const scenarios = traces.map((trace) => {
         content: [{ type: "text", text: probe ? probeQuestion(probe) : `Reply only with ${expected}.` }],
       });
       assert.ok(!probe || !probeQuestion(probe).includes(probe.value), "probe question leaked its answer");
-      const { messages: shaped, changed, paged = 0, faults = 0 } = arm.transform(history);
+      const { messages: shaped, changed, paged = 0, faults = 0, appended = [] } = arm.transform(history);
       const input = model.api === "openai-responses"
         ? convertResponsesMessages(model, { messages: shaped }, new Set([model.provider]))
         : convertCompletionsMessages(model, { messages: shaped }, { supportsDeveloperRole: false });
@@ -314,6 +314,7 @@ const scenarios = traces.map((trace) => {
         prefix, previousItems: previous.length, estPromptTokens, recoverable, body,
       });
       previous = items;
+      history.push(...appended);
       history.push({
         role: "assistant", timestamp: 0, api: model.api, provider: model.provider, model: model.id,
         stopReason: "stop", content: [{ type: "text", text: "OK." }],

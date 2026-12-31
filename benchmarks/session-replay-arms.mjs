@@ -1,7 +1,7 @@
 import projection from "../projection.ts";
 
-export const BUILTIN_ARMS = ["full", "report", "apply", "apply-legacy", "pressure", "paging"];
-export const OFFLINE_ARMS = ["full", "report", "apply", "apply-legacy", "pressure", "paging"];
+export const BUILTIN_ARMS = ["full", "report", "apply", "apply-legacy", "pressure", "paging", "paging-once", "paging-append"];
+export const OFFLINE_ARMS = ["full", "report", "apply", "apply-legacy", "pressure", "paging", "paging-once", "paging-append"];
 export const PAGING_MARKER = "[paged result]";
 const PAGE_PRESERVE_MESSAGES = 8;
 const PAGE_MIN_CHARS = 200;
@@ -77,8 +77,10 @@ function matchesQuery(terms, query) {
   return terms.some((term) => haystack.includes(term.toLowerCase()));
 }
 
-function createPagingArm(name) {
+function createPagingArm(name, { sticky = false, appendRestores = false } = {}) {
   const faulted = new Set();
+  const basePaged = new Set();
+  let initialized = false;
   return {
     name,
     observe() {},
@@ -88,25 +90,43 @@ function createPagingArm(name) {
       const cutoff = messages.length - PAGE_PRESERVE_MESSAGES;
       let paged = 0;
       let faults = 0;
+      const restores = [];
+      const restoredThisRequest = new Set();
       const output = messages.map((message, index) => {
         if (message.role !== "toolResult" || index >= cutoff) return message;
         const text = messageText(message);
         if (text.length < PAGE_MIN_CHARS) return message;
         const callId = String(message.toolCallId ?? `page-${index}`);
+        if (sticky && initialized && !basePaged.has(callId)) return message;
         const call = callFor(messages, callId);
         const terms = pageTerms({ ...message, toolCallId: callId }, call, text);
-        if (!faulted.has(callId) && matchesQuery(terms, query)) {
+        if (appendRestores) {
+          if (!restoredThisRequest.has(callId) && matchesQuery(terms, query)) {
+            restoredThisRequest.add(callId);
+            faults += 1;
+            restores.push({
+              role: "user", timestamp: 0,
+              content: [{ type: "text", text: `[restored page] ${message.toolName} ${callId}\n${text}` }],
+            });
+          }
+        } else if (!faulted.has(callId) && matchesQuery(terms, query)) {
           faulted.add(callId);
           faults += 1;
         }
-        if (faulted.has(callId)) return message;
+        if (!appendRestores && faulted.has(callId)) return message;
+        if (sticky && !initialized) basePaged.add(callId);
         const keys = resultKeys(text).slice(0, 8);
         const args = call?.arguments && typeof call.arguments === "object" ? JSON.stringify(call.arguments).slice(0, 120) : "";
         const placeholder = `${PAGING_MARKER} ${callId}: ${message.toolName}${args ? ` ${args}` : ""}${keys.length ? ` keys=${keys.join(",")}` : ""}`;
         paged += 1;
         return { ...message, content: [{ type: "text", text: placeholder }] };
       });
-      return { messages: output, changed: paged > 0, paged, faults };
+      if (sticky) initialized = true;
+      return {
+        messages: restores.length ? [...output, ...restores] : output,
+        changed: paged > 0 || restores.length > 0, paged, faults,
+        ...(appendRestores && { appended: restores }),
+      };
     },
   };
 }
@@ -117,6 +137,8 @@ export function createArm(name, model, catalogCost, { baselinePercent = 40, pres
     return { name, transform: (messages) => ({ messages, changed: false }), observe() {} };
   }
   if (name === "paging") return createPagingArm(name);
+  if (name === "paging-once") return createPagingArm(name, { sticky: true });
+  if (name === "paging-append") return createPagingArm(name, { sticky: true, appendRestores: true });
   const handlers = new Map();
   const runtime = projection({
     on: (event, handler) => handlers.set(event, handler),
