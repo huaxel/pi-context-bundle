@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 - 2026-12-31
 
 - **Projection is opt-in**: the default bundle now loads compaction, restart,
   parent lookup, and `/pin` without registering the five projection tools or
